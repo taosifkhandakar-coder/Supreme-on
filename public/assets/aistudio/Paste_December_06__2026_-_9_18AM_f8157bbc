@@ -1,0 +1,1246 @@
+SUPREME ON
+Complete Android Application Development Specification
+Advanced App Usage, Screen-Time, Battery Intelligence, Network & Device Monitoring Platform
+Application Name: Supreme ON
+Platform: Android
+Development Language: Kotlin
+Development Environment: Code on the Go
+Required Deliverable: Complete, functional Android Studio/Gradle project packaged in a ZIP file.
+Development Approach: Build the entire application from scratch.
+ 
+PART 1 — PROJECT OVERVIEW AND OBJECTIVES
+1. Product Vision
+Develop Supreme ON, a comprehensive Android device-monitoring and intelligence application that provides detailed information about smartphone usage, individual application activity, screen time, battery consumption, energy usage, battery health, network traffic, USB peripheral connections, and charging/discharging behavior.
+The application should combine the capabilities of:
+•	Advanced application usage trackers.
+•	Screen-time analytics applications.
+•	Battery monitoring applications.
+•	Battery health and capacity estimation tools.
+•	Network traffic monitoring applications.
+•	Device activity monitoring systems.
+•	USB peripheral monitoring tools.
+•	Charging and discharging analytics.
+•	Real-time device information dashboards.
+Supreme ON should provide users with complete visibility into how they use their smartphones and how individual applications and device activities consume resources.
+All monitoring data should be stored permanently in a local SQLite database, enabling detailed historical analysis without requiring an internet connection.
+The application must prioritize:
+1.	Measurement accuracy.
+2.	Correct resource attribution.
+3.	Detailed historical analytics.
+4.	Efficient database architecture.
+5.	Minimal background battery consumption.
+6.	High performance.
+7.	Privacy and offline operation.
+8.	Modern and polished user experience.
+9.	Reliable background monitoring.
+10.	Compatibility with Code on the Go.
+ 
+PART 2 — APPLICATION NAVIGATION AND HOME DASHBOARD
+2. Main Navigation
+Use a modern floating bottom navigation bar to navigate between six primary application destinations.
+1.	Home: Live device dashboard and daily overview.
+2.	Usage: Application usage and screen-time analytics.
+3.	Battery: Battery monitoring, consumption, health and sessions.
+4.	Network: Wi-Fi and mobile-data monitoring.
+5.	Devices: USB peripheral and external power monitoring.
+6.	Settings: Monitoring configuration, permissions and data management.
+Each destination must have a dedicated interface with consistent navigation behavior.
+Use a floating navigation bar with appropriate icons and compact labels.
+Avoid unnecessary navigation complexity.
+3. Home — Intelligent Device Dashboard
+The Home screen should provide a comprehensive overview of current device activity.
+It should function as a premium device-intelligence dashboard.
+3.1 Live Battery Overview
+Display:
+•	Current battery percentage.
+•	Charging/discharging status.
+•	Remaining battery charge (mAh), when supported.
+•	Live battery current (mA).
+•	Battery voltage (V).
+•	Instantaneous battery power (W).
+•	Battery temperature (°C).
+•	Battery cycle count, when available.
+•	Current power source.
+•	Current charging/discharging session.
+•	Last successful battery measurement.
+Use a prominent battery visualization with a clear percentage indicator.
+3.2 Today's Activity Overview
+Provide summary cards for:
+•	Total interactive screen-on time.
+•	Combined application foreground time.
+•	Daily average screen-on time.
+•	Number of applications used.
+•	Total application foreground sessions.
+•	Whole-device battery discharge.
+•	Application-attributed battery consumption.
+•	Total energy consumption (J).
+•	Total charging sessions.
+•	Total network data consumption.
+•	USB device connections.
+3.3 Top Applications
+Show the most active applications today.
+Each entry should contain:
+•	Application icon.
+•	Application name.
+•	Foreground usage duration.
+•	Estimated battery consumption.
+•	Estimated energy consumption.
+•	Percentage of combined application foreground time.
+Provide a View All action to open detailed application analytics.
+3.4 Intelligent Runtime Predictions
+When sufficient valid measurements are available, estimate:
+•	Remaining screen-on runtime.
+•	Remaining current-application runtime.
+•	Runtime under recent device usage conditions.
+•	Remaining discharge-session runtime.
+All predictions must be based on actual collected measurements.
+Clearly distinguish measured data from estimated values.
+Do not produce unsupported predictions when sufficient measurements are unavailable.
+3.5 Monitoring Status
+Display operational status for:
+•	Application foreground tracking.
+•	Screen-time tracking.
+•	Battery monitoring.
+•	Network monitoring.
+•	USB monitoring.
+•	Background services.
+•	Required permissions.
+•	Last successful collection.
+Use clear indicators for active, inactive, restricted, permission-required and unavailable states.
+ 
+PART 3 — APPLICATION USAGE AND SCREEN-TIME MONITORING
+4. Monitoring Architecture
+Use Android Accessibility Service events as the primary mechanism for detecting the currently focused foreground application.
+Also integrate Android UsageStats and UsageEvents APIs for historical reconciliation and verification.
+The system must accurately track:
+•	Application foreground activity.
+•	Screen-on activity.
+•	Screen-off boundaries.
+•	Application transitions.
+•	Foreground session duration.
+•	Application session count.
+•	Historical application usage.
+5. Single-Application Foreground Attribution
+Only one application may receive foreground screen-on attribution at any particular moment.
+When multiple applications or activities coexist, attribute usage to the application that currently has actual foreground focus.
+Example:
+If Application A is displayed and Application B is running in the background, only Application A receives the corresponding foreground duration.
+When focus changes from Application A to Application B:
+•	Close Application A's foreground interval.
+•	Start Application B's foreground interval.
+•	Prevent overlapping attribution.
+•	Ensure the same interval is never counted twice.
+Handle:
+•	Application transitions.
+•	Split-screen activity.
+•	Picture-in-picture where applicable.
+•	System interfaces.
+•	Notification shade.
+•	Permission dialogs.
+•	Launcher activity.
+•	Lock screen.
+•	Screen transitions.
+Establish a consistent attribution policy for system applications and overlays.
+6. Screen-Off Monitoring Behavior
+Application foreground activity attribution must completely pause when the screen turns off.
+At the screen-off boundary:
+1.	Close the currently active application interval.
+2.	Record the last valid battery measurement.
+3.	Stop screen-on application attribution.
+4.	Record the screen-off timestamp.
+At the next screen-on event:
+1.	Record the first valid battery measurement.
+2.	Reinitialize foreground detection.
+3.	Identify the actual focused application.
+4.	Start a new application foreground interval.
+Do not assign screen-off battery consumption to the last foreground application.
+Continuous application-attribution processing must remain stopped during screen-off periods.
+Collect only the necessary battery boundary measurements during screen-off operation, using an appropriate low-power strategy.
+7. Screen-Off Battery Consumption
+Estimate whole-device screen-off battery consumption using remaining battery charge readings from both boundaries.
+Formula:
+Screen-Off Discharge (mAh) = Remaining Charge Before Screen-Off (mAh) − Remaining Charge After Screen-On (mAh)
+Handle:
+•	Missing endpoint readings.
+•	Invalid charge-counter values.
+•	Negative or inconsistent measurements.
+•	Battery percentage changes.
+•	Charging interruptions.
+•	Measurement gaps.
+This is device-level consumption.
+Never assign it to individual applications without an independently supported attribution method.
+8. Per-Application Metrics
+For every installed application, track and display the following information.
+8.1 Battery and Energy
+•	Estimated battery consumption (mAh).
+•	Estimated energy consumption (J).
+•	Average attributed current (mA).
+•	Average attributed power (W).
+Average Current:
+Average Current (mA) = Total Attributed mAh ÷ Total On-Battery Foreground Time (hours)
+Average Power:
+Average Power (W) = Total Attributed Energy (J) ÷ Total On-Battery Foreground Time (seconds)
+Use the same valid attribution intervals for all related calculations.
+When valid measurements are insufficient, display unavailable rather than producing misleading values.
+8.2 Screen Time and Sessions
+•	On-battery foreground time.
+•	Total foreground time, including charging and discharging periods.
+•	Total foreground session count.
+•	Number of launches where reliably detectable.
+•	Average session duration.
+•	Individual session durations.
+8.3 Network Usage
+Track:
+•	Mobile data downloaded.
+•	Mobile data uploaded.
+•	Total mobile data.
+•	Wi-Fi data downloaded.
+•	Wi-Fi data uploaded.
+•	Total Wi-Fi data.
+•	Combined network consumption.
+Represent unavailable records separately from genuine zero consumption.
+9. Individual Application Detail Page
+Tapping an application should open a dedicated analytical page.
+Organize it into the following sections.
+Application Overview
+•	Application icon.
+•	Application name.
+•	Total foreground time.
+•	On-battery foreground time.
+•	Number of foreground sessions.
+•	Average session duration.
+•	Percentage of combined application usage.
+Battery Analytics
+•	Attributed mAh.
+•	Estimated energy (J).
+•	Average current (mA).
+•	Average power (W).
+•	On-battery attribution duration.
+Network Analytics
+•	Downloaded data.
+•	Uploaded data.
+•	Wi-Fi consumption.
+•	Mobile-data consumption.
+•	Total network consumption.
+Historical Usage
+Provide hourly, daily, monthly and yearly statistics.
+Every historical period should show the available usage, battery, energy, network and session information.
+10. Application Usage Exploration
+Application usage must be accessible in two ways.
+By Application
+Select an application and examine its complete history.
+By Date
+Select a date and examine all applications used during that period.
+Provide application search, filtering and sorting.
+Allow users to include or exclude system applications.
+Available sorting options:
+•	Highest foreground time.
+•	Highest battery consumption.
+•	Highest energy consumption.
+•	Highest average power.
+•	Highest session count.
+•	Highest network consumption.
+ 
+PART 4 — SCREEN-TIME ANALYTICS AND HISTORICAL NAVIGATION
+11. Screen-Time Overview
+Provide these time filters:
+•	Today.
+•	Yesterday.
+•	This Week.
+•	Last 7 Days.
+•	Last 30 Days.
+•	This Month.
+•	Last Month.
+•	This Year.
+•	Lifetime.
+•	Custom Date Range.
+Display:
+•	Total screen-on time.
+•	Daily average screen-on time.
+•	Number of active days.
+•	Combined application foreground time.
+•	Number of applications used.
+•	Number of sessions.
+•	Historical usage trends.
+The custom date-range selector must allow users to select starting and ending dates.
+Use proper local-calendar date boundaries.
+12. Hierarchical Historical Navigation
+The entire application must use lazy loading, drill-down navigation and hierarchical historical data loading.
+Navigation structure:
+Lifetime → Year → Month → Day → Hour
+Examples:
+•	Selecting a year displays monthly information.
+•	Selecting a month displays daily information.
+•	Selecting a day displays hourly statistics.
+•	Selecting an hour opens available detailed records.
+Apply the same architecture throughout screen-time, application, battery, energy, and network analytics.
+Avoid loading the entire lifetime dataset into memory.
+Load only the records required for the selected period.
+13. Hourly Screen-Time Dashboard
+Provide a dedicated 24-hour usage profile.
+For each local clock hour, display:
+•	Actual screen-on duration.
+•	Percentage of the selected day's total screen-on time.
+•	Historical average for that hour, where sufficient history exists.
+•	Relative activity intensity.
+Allow users to select any recorded date.
+Clearly distinguish actual hourly usage from historical hourly averages.
+Use professional charts and intuitive visualizations.
+14. Time Precision
+All durations throughout the application must support second-level precision.
+Example:
+1h 23m 55s
+Do not unnecessarily round duration values to whole minutes.
+Use consistent duration formatting across application lists, charts, session details and floating overlays.
+ 
+PART 5 — DATABASE, STORAGE AND AGGREGATION
+15. Permanent Local Database
+Use SQLite for permanent local storage.
+Create a properly structured database with:
+•	Indexed tables.
+•	Foreign keys where appropriate.
+•	Efficient queries.
+•	Database transactions.
+•	Schema versioning.
+•	Database migration support.
+Store:
+•	Application identities.
+•	Foreground sessions.
+•	Screen-on sessions.
+•	Screen-off intervals.
+•	Hourly application aggregates.
+•	Daily aggregates.
+•	Battery samples.
+•	Battery sessions.
+•	Charging/discharging summaries.
+•	Battery-health measurements.
+•	Energy measurements.
+•	Network usage records.
+•	USB device information.
+•	USB connection history.
+•	External power-source records.
+•	User settings.
+•	Monitoring metadata.
+16. Hourly Aggregation
+Raw monitoring sessions and temporary measurements should initially be stored in temporary database tables.
+Aggregate collected information into hourly buckets.
+All related application metrics for the same application and hour should belong to one logical aggregate record.
+Each record should contain:
+•	Application identity.
+•	Hour start timestamp.
+•	Local calendar date.
+•	Total foreground duration.
+•	On-battery foreground duration.
+•	Charging foreground duration.
+•	Foreground session count.
+•	Estimated battery consumption (mAh).
+•	Estimated energy (J).
+•	Average attributed current.
+•	Average attributed power.
+•	Network download.
+•	Network upload.
+•	Wi-Fi consumption.
+•	Mobile-data consumption.
+Fields that are unavailable should remain explicitly unavailable rather than being stored as confirmed zeros.
+Example: 10:00–11:00
+Application A:
+•	Foreground time: 45 minutes.
+•	On-battery foreground time: 40 minutes.
+•	Battery consumption: 1000 mAh.
+•	Energy: X Joules.
+•	Average current: X mA.
+•	Average power: X W.
+•	Wi-Fi data: X MB.
+•	Mobile data: X MB.
+All related measurements must correspond to the same actual hourly interval.
+Calculate averages from cumulative totals and their correct underlying durations.
+Do not average previously calculated averages without appropriate weighting.
+17. Raw Data Retention
+Raw sessions and temporary monitoring data should be automatically deleted 24 hours after the associated session ends.
+This deletion must happen only after successful aggregation and permanent storage of all dependent information.
+Requirements:
+1.	Never delete raw data before successful aggregation.
+2.	Use database transactions.
+3.	Make aggregation idempotent.
+4.	Avoid duplicate historical totals.
+5.	Retain unprocessed records for retry.
+6.	Preserve pending sessions after interruptions.
+7.	Retain permanent hourly and daily aggregates.
+8.	Retain finalized charging/discharging summaries.
+9.	Retain compressed historical session profiles needed for long-term graphs.
+For high-frequency battery measurements, retain compressed, downsampled or summary time-series information permanently so users can inspect historical sessions after raw-sample cleanup.
+Use a safe cleanup process that cannot accidentally delete unrelated historical information.
+ 
+PART 6 — LIVE BATTERY MONITORING
+18. Live Battery Dashboard
+Create a dedicated live battery monitor.
+Display:
+•	Charging/discharging status.
+•	Battery percentage.
+•	Remaining battery charge (mAh).
+•	Live current flow (mA).
+•	Voltage (V).
+•	Instantaneous power (W).
+•	Battery temperature (°C).
+•	Current charging source.
+•	Current session duration.
+•	Screen-on session duration.
+•	Screen-off session duration.
+Use supported public Android battery APIs, particularly BatteryManager properties where available.
+For remaining charge, use the system charge-counter property when exposed by the device.
+Clearly indicate unsupported measurements.
+19. Configurable Battery Sampling
+Provide collection intervals:
+•	1 second.
+•	2 seconds.
+•	5 seconds.
+•	10 seconds.
+•	15 seconds.
+•	30 seconds.
+•	60 seconds.
+The user must be able to select one-second high-precision sampling.
+Also implement adaptive low-power sampling.
+Requirements:
+•	Record actual sample timestamps.
+•	Avoid duplicate collection.
+•	Avoid unnecessary background wakeups.
+•	Preserve measurement boundaries.
+•	Record missing intervals.
+•	Use real collected values.
+•	Avoid fabricating measurements.
+Warn users that one-second sampling can increase background battery consumption and that Android's execution restrictions may limit continuous collection.
+20. Current, Voltage, Power and Energy
+Calculate battery power using:
+Power (W) = Voltage (V) × Current (A)
+Record:
+•	Current.
+•	Voltage.
+•	Power.
+•	Timestamp.
+•	Battery percentage.
+•	Remaining charge.
+•	Temperature.
+•	Charging/discharging state.
+Calculate energy by integrating valid power measurements over time.
+Energy (J) = Power (W) × Time (seconds)
+Use numerical integration for changing power values.
+21. Screen-On and Screen-Off Battery Statistics
+For every charging/discharging session, separately calculate:
+•	Screen-on duration.
+•	Screen-off duration.
+•	Screen-on consumption.
+•	Screen-off consumption.
+•	Screen-on energy.
+•	Screen-off energy.
+Use the screen-off boundary measurement method for device-level screen-off consumption.
+Do not attribute screen-off consumption to applications.
+22. Charging Power Analytics
+For every charging session, calculate:
+Screen-On Charging
+•	Minimum power.
+•	Average power.
+•	Maximum power.
+Screen-Off Charging
+•	Minimum power.
+•	Average power.
+•	Maximum power.
+The average charging-power calculation must exclude the charging plateau period after the battery reaches 100% or becomes stably limited around 80% because of battery-protection features.
+Retain the actual session duration but do not allow charging plateau time to distort the active charging-power average.
+When the protection limit or plateau cannot be identified confidently, mark the result as uncertain.
+Also provide equivalent useful power statistics for discharging sessions.
+ 
+PART 7 — BATTERY HEALTH AND CAPACITY ESTIMATION
+23. Capacity Estimation
+Estimate battery capacity from changes in remaining battery charge during charging and discharging sessions.
+Formula:
+Estimated Capacity (mAh) = (Absolute Change in Remaining mAh ÷ Absolute Change in Battery Percentage Points) × 100
+Example:
+If remaining capacity changes by 600 mAh while battery percentage changes by 20 percentage points:
+Estimated capacity = (600 ÷ 20) × 100 = 3000 mAh.
+Perform this calculation separately for charging and discharging sessions.
+24. Session Eligibility
+Accept a capacity-estimation session only when:
+•	Starting remaining mAh is valid.
+•	Ending remaining mAh is valid.
+•	Starting battery percentage is valid.
+•	Ending battery percentage is valid.
+•	Absolute percentage change is at least 20 percentage points.
+•	Measurements are internally consistent.
+•	Required session boundaries are available.
+The 20% threshold means at least a 20-percentage-point change, not simply an ending battery percentage above 20%.
+Reject unsuitable sessions.
+25. Capacity Estimation History
+Maintain separate historical sets for:
+•	Charging sessions.
+•	Discharging sessions.
+Use the latest 100 valid charging sessions and latest 100 valid discharging sessions for the primary historical averages when enough data is available.
+Also calculate a supplementary recent-history estimate using valid measurements within a rolling 60-day period.
+Display both estimates separately.
+For every estimate, show:
+•	Estimated capacity.
+•	Accepted session count.
+•	Estimation period.
+•	Measurement quality.
+•	Confidence status.
+Use suitable statistical validation and reject obvious measurement outliers.
+When fewer than 100 qualified sessions exist, use the available valid sessions and clearly show the actual sample count.
+26. Design Capacity and Health Percentage
+Provide an option to manually enter the manufacturer's battery design capacity.
+Calculate:
+Battery Health (%) = Estimated Battery Capacity ÷ Design Capacity × 100
+Display:
+•	Design capacity (mAh).
+•	Estimated capacity (mAh).
+•	Estimated health percentage.
+•	Charging-based health.
+•	Discharging-based health.
+•	Combined estimated health.
+•	Supplementary 60-day estimate.
+•	Accepted session counts.
+•	Measurement quality.
+Do not treat Android battery percentage as a direct measurement of battery health.
+Do not display a definitive health result when reliable measurements are unavailable.
+ 
+PART 8 — CHARGING AND DISCHARGING SESSION HISTORY
+27. Session Detection and Continuation
+Track charging and discharging sessions separately.
+Every completed logical session must be permanently stored.
+If a charging/discharging session ends and another session of the same type starts within 2 minutes, continue the previously established logical session instead of creating a completely new session.
+Preserve the interruption as a recorded gap.
+Do not include unobserved gaps in active charging or discharging measurement intervals.
+Do not merge charging and discharging sessions with each other.
+28. Charging Session Summary
+Record:
+•	Start time.
+•	End time.
+•	Initial battery percentage.
+•	Final battery percentage.
+•	Percentage change.
+•	Initial remaining mAh.
+•	Final remaining mAh.
+•	Estimated charged mAh.
+•	Session duration.
+•	Screen-on duration.
+•	Screen-off duration.
+•	Charging source.
+•	Average current.
+•	Average power.
+•	Minimum power.
+•	Maximum power.
+•	Energy received when measurable.
+•	Average temperature.
+•	Sample count.
+•	Measurement gaps.
+•	Capacity-estimation eligibility.
+29. Discharging Session Summary
+Record:
+•	Start time.
+•	End time.
+•	Initial battery percentage.
+•	Final battery percentage.
+•	Percentage change.
+•	Initial remaining mAh.
+•	Final remaining mAh.
+•	Estimated discharged mAh.
+•	Session duration.
+•	Screen-on duration.
+•	Screen-off duration.
+•	Average current.
+•	Average power.
+•	Minimum power.
+•	Maximum power.
+•	Energy consumed.
+•	Average temperature.
+•	Sample count.
+•	Measurement gaps.
+•	Capacity-estimation eligibility.
+30. Detailed Session History
+Every charging/discharging session must have a dedicated detail page.
+Display graphs for:
+•	Current versus time.
+•	Power versus time.
+•	Voltage versus time.
+•	Battery percentage versus time.
+•	Temperature versus time.
+•	Screen-on and screen-off intervals.
+Provide a chronological sample/event summary.
+Provide paginated detailed samples while available.
+After raw-sample cleanup, historical charts must remain accessible through permanent compressed session profiles.
+ 
+PART 9 — APPLICATION BATTERY ATTRIBUTION
+31. Battery Attribution Engine
+Implement a dedicated application battery-attribution system.
+Use actual foreground intervals and timestamped battery measurements to estimate the battery consumption associated with individual applications.
+Requirements:
+•	Only one application receives foreground attribution at a time.
+•	Charging intervals must be distinguished from on-battery intervals.
+•	Screen-off battery consumption must remain device-level consumption.
+•	Overlapping application attribution must be prevented.
+•	Duplicate attribution must be prevented.
+•	Unobserved periods must be identified.
+•	Application-attributed discharge must be reconciled against whole-device discharge.
+Maintain separate categories for:
+•	Application-attributed discharge.
+•	Unallocated device discharge.
+•	Screen-off discharge.
+•	Unmatched estimates.
+•	Reconciliation adjustments.
+Do not silently assign all device discharge to applications.
+Clearly explain that individual application battery consumption is estimated through device measurements and attribution algorithms, not directly measured by the hardware for each application.
+32. Application Battery Ranking
+Provide application ranking based on:
+•	Highest attributed mAh.
+•	Highest estimated energy.
+•	Highest average power.
+•	Longest on-battery foreground duration.
+•	Highest average attributed current.
+Display application icons, names, values and measurement coverage.
+Allow system applications to be included or excluded.
+ 
+PART 10 — FLOATING TIMER AND INFORMATION OVERLAYS
+33. Floating Timer
+Implement a customizable floating timer visible above other applications.
+Users must be able to drag it anywhere on the screen.
+Provide customization options for:
+•	Text color using hexadecimal color codes.
+•	Background color using hexadecimal color codes.
+•	Text size.
+•	Text thickness/font weight.
+•	Background enable/disable.
+•	Opacity.
+•	Position.
+•	Time display format.
+The floating timer must use a compact four-row layout.
+34. Four Floating Timer Modes
+Mode 1 — Today's Overall Screen-On Statistics
+Display four values:
+1.	Total mAh consumed today during screen-on operation.
+2.	Total screen-on time today.
+3.	All-app average power today.
+4.	Estimated remaining screen-on time.
+Remaining-energy calculation:
+Remaining Energy (J) = Remaining Battery Charge (mAh) × Current Battery Voltage (V) × 3.6
+Estimated remaining time:
+Remaining Time (seconds) = Remaining Energy (J) ÷ All-App Average Power (W)
+The all-app average power should use total valid application-attributed energy and corresponding on-battery application foreground duration.
+Mode 2 — Current Foreground Application
+Display:
+1.	Current application's total attributed mAh used today.
+2.	Current application's total foreground time today.
+3.	Current application's average attributed power today.
+4.	Estimated remaining screen-on time under the application's average-power conditions.
+Use actual application-attributed measurements.
+Do not include charging consumption in the mAh-based battery-use calculation.
+Mode 3 — Current Discharging Session
+Display:
+1.	Current discharging-session mAh consumed.
+2.	Screen-on time during the session.
+3.	Session average power.
+4.	Estimated remaining discharge time.
+The average power must use valid whole-device discharge measurements.
+Mode 4 — Activation-Based Statistics
+This mode must activate and deactivate only through a tap-and-hold gesture lasting 2 seconds.
+Every activation must restart the counters from zero.
+Display:
+1.	mAh consumed since activation.
+2.	Screen-on time since activation.
+3.	Average power since activation.
+4.	Estimated remaining screen-on time.
+Use valid application-attributed measurements and corresponding on-battery active intervals.
+35. Mode Switching and Identification
+A normal tap should switch between Modes 1, 2 , 3 and 4 (when available).
+A tap-and-hold lasting 2 seconds should activate or deactivate Mode 4.
+When Mode 4 is deactivated, return to the previously selected standard mode.
+Provide direct mode selection from the application's settings as well.
+All four modes must display values only.
+Do not display descriptive words or measurement units in the four floating timer rows.
+Prefix the mAh value with the appropriate identification letter:
+•	A — Mode 1.
+•	B — Mode 2.
+•	C — Mode 3.
+•	D — Mode 4.
+The remaining three rows must contain values only.
+36. Floating Timer Time Format
+Provide two options.
+Full Precision: HH:MM:SS
+Compact:
+•	When hours exist: HH:MM.
+•	When duration is below one hour: +MM:SS.
+Examples:
+•	02:35
+•	+45:32
+37. Floating Information Window
+Implement a separate customizable floating information window.
+It must provide:
+•	Display above other applications.
+•	Configurable information rows.
+•	Adjustable X/Y position.
+•	Adjustable width and height.
+•	Adjustable text size.
+•	Text and background colors.
+•	Adjustable opacity.
+•	Optional background.
+•	Value-only display.
+•	Icon-based display.
+•	Automatic corner shifting.
+•	Configurable corner-rotation interval.
+•	Non-touchable mode where touches pass through to the application underneath.
+Allow the floating timer and information window to be independently enabled or disabled.
+ 
+PART 11 — NETWORK MONITORING
+38. Network Monitoring Architecture
+Develop a complete Network module.
+Use supported Android network statistics APIs.
+Do not require VPN-based traffic interception for ordinary network-usage monitoring.
+Use available network statistics to identify:
+•	Application UID.
+•	Wi-Fi traffic.
+•	Mobile-data traffic.
+•	Download volume.
+•	Upload volume.
+Respect Android permissions and system limitations.
+39. Network Dashboard
+Display:
+•	Total downloaded data.
+•	Total uploaded data.
+•	Combined data consumption.
+•	Wi-Fi download.
+•	Wi-Fi upload.
+•	Mobile-data download.
+•	Mobile-data upload.
+•	Current connection type.
+•	Network connection status.
+Use MB, GB and appropriate units.
+40. Per-Application Network Usage
+For individual applications display:
+•	Application icon.
+•	Application name.
+•	Downloaded data.
+•	Uploaded data.
+•	Total network consumption.
+•	Wi-Fi download/upload.
+•	Mobile-data download/upload.
+Provide sorting by:
+•	Highest total consumption.
+•	Highest download.
+•	Highest upload.
+•	Highest Wi-Fi consumption.
+•	Highest mobile-data consumption.
+Allow system applications to be included or excluded.
+41. Historical Network Analytics
+Provide:
+•	Hourly usage where supported.
+•	Daily usage.
+•	Weekly usage.
+•	Monthly usage.
+•	Yearly usage.
+•	Lifetime usage.
+•	Custom date ranges.
+Provide Wi-Fi and mobile-data comparison charts.
+Clearly represent actual Android statistics granularity.
+Do not fabricate hourly or one-second network statistics when the Android system provides only cumulative or coarser measurements.
+42. Data Usage Management
+Allow configuration of:
+•	Monthly data allowance.
+•	Billing-cycle start date.
+•	Mobile-data threshold.
+•	Warning threshold.
+•	Daily data alerts.
+•	High-data-usage application notifications.
+Show current consumption, remaining allowance and billing-cycle progress.
+ 
+PART 12 — USB AND CHARGING MONITORING
+43. Independent Monitoring Types
+USB peripheral monitoring and external power-source monitoring must be implemented as two independent systems.
+The insertion of a USB peripheral does not automatically mean that the battery is charging.
+A charging event does not automatically mean that a USB data peripheral has been connected.
+44. USB Connection Statistics
+Display:
+•	USB insertions today.
+•	USB insertions this week.
+•	USB insertions this month.
+•	Lifetime USB insertions.
+•	Currently connected devices.
+•	Unique USB devices/models observed.
+Provide independent period filters:
+•	Today.
+•	This Week.
+•	This Month.
+•	Lifetime.
+45. Individual USB Device Tracking
+Provide a device-selection dropdown.
+For each selected device display:
+•	Device name or detected description.
+•	USB vendor ID.
+•	USB product ID.
+•	Device category.
+•	Number of insertions.
+•	Connection duration today.
+•	Connection duration this month.
+•	Lifetime connection duration.
+•	Current connection status.
+•	Most recent connection information.
+45.1 Device Identification
+Use a serial-number fingerprint when Android exposes a usable serial number and the required permission is granted.
+Otherwise, identify devices using available USB path information and vendor/product identifiers.
+Acknowledge that device identity may change following USB re-enumeration when stable identifiers are unavailable.
+Never claim certain physical-device identity using insufficient identification information.
+46. USB Device Categories
+Recognize categories when exposed by USB descriptors.
+Examples:
+•	USB audio devices.
+•	Communication devices.
+•	Keyboards and mice.
+•	Human Interface Devices.
+•	Imaging devices.
+•	Printers.
+•	Storage devices.
+•	USB hubs.
+•	CDC data devices.
+•	Smart-card devices.
+•	USB video devices.
+•	Vendor-specific devices.
+•	Generic USB devices.
+Do not assume that every connected USB device exposes sufficient information for accurate classification.
+47. USB Connection History
+Maintain chronological records of:
+•	Device attached events.
+•	Device detached events.
+•	Connection start time.
+•	Disconnection time.
+•	Connection duration.
+•	Currently active connections.
+•	Estimated disconnections caused by monitoring interruptions.
+Make estimated disconnect events distinguishable from directly detected events.
+48. External Power and Charging
+Recognize supported power-source categories:
+•	USB.
+•	AC.
+•	Wireless.
+•	Other.
+Record:
+•	Charging start time.
+•	Charging end time.
+•	Initial battery level.
+•	Final battery level.
+•	Duration.
+•	Charging source.
+•	Collected battery information.
+Android may not expose the charger's brand or model. Do not invent charger identity information.
+49. USB and Charging Export
+Provide a feature titled:
+Export USB and Charging History as CSV
+Use the Android document-selection interface to let users choose where to save the exported file.
+Include available device identifiers, event timestamps, connection duration and charging-source information.
+50. USB Monitoring Service
+Use Android USB attach/detach events instead of continuous unnecessary polling.
+Use appropriate Android broadcast/event handling and background monitoring.
+Include automatic recovery where Android permits it.
+USB connection history must remain independent of screen-time, battery and network history deletion.
+ 
+PART 13 — SETTINGS AND PERMISSION MANAGEMENT
+51. Permission Setup Wizard
+On initial application launch, provide a step-by-step permission setup wizard.
+Include:
+•	Usage Access.
+•	Accessibility Service.
+•	Notification permission.
+•	Display over other applications.
+•	Background monitoring requirements.
+•	Permissions required for supported monitoring modules.
+For each permission explain:
+•	Why it is required.
+•	Which functionality depends on it.
+•	Current permission status.
+•	How the user can grant or restore it.
+Do not request unnecessary permissions.
+52. Independent Monitoring Controls
+Allow users to independently enable or disable:
+•	Application foreground tracking.
+•	Screen-time tracking.
+•	Battery monitoring.
+•	Network monitoring.
+•	USB monitoring.
+•	Floating timer.
+•	Floating information window.
+•	Automatic recovery.
+Disabling one monitoring subsystem must not unnecessarily stop unrelated features.
+Show monitoring status clearly.
+53. Automatic UI Refresh
+Provide an option to enable or disable automatic UI refreshing.
+Background monitoring must continue independently of the UI refresh setting.
+Add a global floating refresh button at the right corner of the application.
+Requirements:
+•	Compact icon-only design.
+•	Universally available throughout the main interface.
+•	Fixed and consistent positioning.
+•	Refreshes relevant visible information.
+•	Avoids unnecessarily reloading unrelated datasets.
+•	Provides manual refresh even when automatic refresh is disabled.
+Refreshing the interface must never create monitoring samples, duplicate historical records or alter stored measurements.
+54. Sampling Configuration
+Provide configurable battery-sampling intervals from 1 to 60 seconds.
+Include:
+•	One-second high-precision mode.
+•	Standard sampling intervals.
+•	Adaptive low-power mode.
+Explain that aggressive sampling can increase battery consumption and that Android background restrictions may affect actual collection frequency.
+55. Automatic Recovery
+Implement suitable recovery for:
+•	Device reboot.
+•	Application task removal.
+•	Monitoring service interruption.
+•	Process termination where Android permits.
+•	Database aggregation interruption.
+•	Temporary permission revocation.
+Display interruptions and recovery status.
+Do not attempt to bypass Android force-stop behavior or claim that OEM restrictions can always be bypassed.
+ 
+PART 14 — DATA MANAGEMENT, BACKUP AND PRIVACY
+56. Data Management Dashboard
+Display:
+•	Database size.
+•	Total historical records.
+•	Temporary-data size.
+•	Aggregate-data size.
+•	Battery-session history size.
+•	Last successful aggregation.
+•	Last backup.
+•	Storage cleanup status.
+57. Backup and Restore
+Provide complete ZIP backup and restoration.
+The backup should include:
+•	Monitoring databases.
+•	Application usage history.
+•	Screen-time aggregates.
+•	Battery history.
+•	Battery-health records.
+•	Network history.
+•	USB history.
+•	Charging/discharging summaries.
+•	Relevant settings.
+Provide:
+•	Full backup.
+•	Full restore.
+•	Backup integrity verification.
+•	Compatibility checking.
+•	Restoration confirmation.
+•	Error reporting.
+Do not silently overwrite existing user information.
+58. Independent History Management
+Provide separate controls for deleting:
+•	Application usage history.
+•	Screen-time history.
+•	Battery history.
+•	Battery-health history.
+•	Network history.
+•	USB history.
+•	Charging history.
+•	Complete monitoring history.
+Allow custom date-range deletion.
+Show a confirmation before destructive operations.
+Deleting screen-time or battery history must not automatically delete USB or charging history.
+59. Privacy and Offline Operation
+All core monitoring and analytics must work offline.
+Keep monitoring information locally by default.
+Do not collect or store:
+•	Passwords.
+•	Typed text.
+•	Personal messages.
+•	Screen contents.
+•	Unnecessary personal information.
+The Accessibility Service must collect only the minimum event and application information necessary for foreground attribution.
+Do not transmit private monitoring information without explicit user consent.
+ 
+PART 15 — INTELLIGENT INSIGHTS
+60. Application Usage Insights
+Provide automatically generated insights:
+•	Most-used application.
+•	Daily screen-time trends.
+•	Applications with increasing usage.
+•	Most active hours.
+•	Daily/weekly comparisons.
+•	Longest sessions.
+•	Average session duration.
+61. Battery Insights
+Provide:
+•	Highest battery-consuming applications.
+•	Highest estimated energy-consuming applications.
+•	Screen-on versus screen-off consumption.
+•	Average discharge rate.
+•	Charging trends.
+•	Estimated remaining runtime.
+•	Battery-health changes.
+•	Unusual battery discharge alerts.
+•	Measurement coverage warnings.
+62. Network Insights
+Provide:
+•	Highest data-consuming applications.
+•	Wi-Fi versus mobile-data comparisons.
+•	Daily data-consumption trends.
+•	Monthly allowance progress.
+•	Applications with unusually high traffic.
+63. Optional Notifications
+Allow optional notifications for:
+•	Excessive daily screen time.
+•	High application usage.
+•	High mobile-data consumption.
+•	Monthly data thresholds.
+•	High battery temperature.
+•	Unusual battery discharge.
+•	Monitoring interruptions.
+•	Permission revocation.
+Keep notifications customizable and nonintrusive.
+ 
+PART 16 — UI AND VISUAL DESIGN
+64. Design Philosophy
+Create a premium, modern, polished Android application.
+The application must not look like a basic technical utility or a collection of unrelated monitoring pages.
+Use Android Material 3 design principles.
+Suggested design direction:
+•	Deep navy and charcoal surfaces.
+•	Cyan, teal or electric-blue accents.
+•	Elegant gradients.
+•	Consistent rounded cards.
+•	Carefully controlled shadows.
+•	Clean typography.
+•	Refined icons.
+•	High-quality charts.
+•	Smooth lightweight transitions.
+Provide both dark and light themes.
+65. Information Architecture
+Use a clear hierarchy for every screen.
+Avoid displaying too many values simultaneously.
+Prioritize:
+•	Most important metrics.
+•	Compact summaries.
+•	Expandable detailed information.
+•	Dedicated analytics pages.
+•	Searchable lists.
+•	Clear date filters.
+Use icons and symbols to reduce unnecessary text in the interface.
+Do not remove important labels when doing so would make measurements ambiguous.
+66. Dashboard and Analytics Components
+Use professionally designed:
+•	Metric cards.
+•	Battery indicators.
+•	Application lists.
+•	Historical date selectors.
+•	Search fields.
+•	Expandable panels.
+•	Bar charts.
+•	Line graphs.
+•	Pie charts where appropriate.
+•	Session timelines.
+•	Data tables.
+•	Progress indicators.
+•	Tooltips.
+•	Empty states.
+•	Error states.
+Charts must contain accurate values, correct units, clear labels and meaningful scales.
+67. User Experience
+Implement:
+•	Responsive layouts.
+•	Smooth scrolling.
+•	Consistent spacing.
+•	Clear typography.
+•	Appropriate touch targets.
+•	Accessible contrast.
+•	Search and filters.
+•	Contextual information.
+•	Fast navigation.
+•	Lightweight animations.
+•	Lazy loading.
+•	Incremental updates.
+•	Proper loading indicators.
+•	Meaningful error messages.
+Optimize for narrow mobile screens and larger displays.
+ 
+PART 17 — PERFORMANCE AND TECHNICAL ARCHITECTURE
+68. Battery Optimization
+Supreme ON must avoid unnecessarily consuming the resources it monitors.
+Prioritize:
+•	Event-driven application tracking.
+•	Efficient Accessibility event processing.
+•	Timestamp-based battery measurements.
+•	Adaptive sampling.
+•	Efficient database indexing.
+•	Incremental aggregation.
+•	Cached calculations.
+•	Background-thread analytics.
+•	Incremental UI updates.
+•	Proper lifecycle management.
+•	Minimal unnecessary wakeups.
+•	Minimal service restarts.
+•	No continuous USB polling.
+•	No unnecessary network requests.
+•	Efficient chart rendering.
+Pay particular attention to Xiaomi HyperOS and Android background execution restrictions.
+Provide appropriate guidance for background autostart and battery-optimization settings.
+69. Application Architecture
+Build a maintainable Kotlin architecture from scratch.
+Separate the following components:
+•	Presentation/UI.
+•	Domain and calculation logic.
+•	Monitoring services.
+•	Foreground attribution.
+•	Screen-time tracking.
+•	Battery monitoring.
+•	Battery attribution.
+•	Battery capacity estimation.
+•	Network monitoring.
+•	USB monitoring.
+•	Session detection.
+•	Database access.
+•	Aggregation.
+•	Backup and restoration.
+•	Settings and permissions.
+Use appropriate repositories and service abstractions.
+Do not put complex monitoring calculations directly inside UI components.
+The UI must read from the database and monitoring repositories rather than generating or changing measurements during rendering.
+70. Build Environment
+The project must be compilable using Code on the Go or another compatible Android development environment.
+Use Kotlin and a compatible Gradle/Android Gradle Plugin configuration.
+Choose stable, mutually compatible dependencies.
+Avoid unnecessary libraries that introduce build failures.
+Make the application package identity stable and document it.
+Provide all required Gradle files, SDK configuration, manifests and resources.
+Do not require an existing Android project to complete the build.
+ 
+PART 18 — DATA ACCURACY AND INTEGRITY
+71. Mandatory Measurement Rules
+1.	Screen-on time and application foreground time must be independently measurable.
+2.	Only one application may receive foreground screen-time attribution at a time.
+3.	Application foreground attribution must pause during screen-off periods.
+4.	Screen-off battery consumption must not be assigned to an application.
+5.	Charging foreground time must be distinguished from on-battery foreground time.
+6.	Charging periods must not be counted as device discharge.
+7.	Application-attributed battery consumption must be distinguished from whole-device discharge.
+8.	Application attribution must reconcile with whole-device measurements without duplication.
+9.	Unallocated consumption must remain separately identifiable.
+10.	Hourly aggregates must reconcile with daily and monthly totals.
+11.	Reconstructed data must never be added twice.
+12.	Screen-time calculations must use actual timestamps.
+13.	Use correct local date and hour boundaries.
+14.	Handle timezone changes and unusual calendar-hour boundaries.
+15.	Missing measurements must not be reported as zero consumption.
+16.	Battery-capacity estimation must reject invalid sessions.
+17.	Power integration must account for measurement gaps.
+18.	One-second sampling must use actual timestamps.
+19.	UI refreshing must not modify historical measurements.
+20.	Database retry operations must not duplicate records.
+21.	USB and external power-source events must remain independent.
+22.	Estimated USB disconnections must be distinguished from directly observed events.
+23.	Application network data must reflect actual Android statistics availability.
+24.	Mark measurements as measured, estimated, recovered, partial or unavailable.
+25.	Never delete permanent aggregate records or finalized session summaries during automatic temporary-data cleanup.
+ 
+PART 19 — DEVELOPMENT AND FINAL DELIVERABLES
+72. Development Workflow
+Build the application from scratch using this specification.
+Before implementation:
+1.	Design the overall application architecture.
+2.	Design the SQLite database schemas.
+3.	Define monitoring and attribution logic.
+4.	Define the aggregation and cleanup system.
+5.	Define the battery-health algorithms.
+6.	Design the navigation structure.
+7.	Develop the UI design system.
+8.	Implement monitoring subsystems independently.
+9.	Integrate the monitoring subsystems.
+10.	Verify data accuracy and historical consistency.
+Develop functional modules rather than creating a static UI prototype.
+Do not leave buttons, charts, monitoring services or settings nonfunctional.
+73. Required Deliverables
+Provide a complete ZIP file containing:
+1.	Complete Android project.
+2.	All Kotlin source files.
+3.	UI implementation and resources.
+4.	Android manifest and permission configuration.
+5.	SQLite database implementation.
+6.	Database schemas and migrations.
+7.	Monitoring services.
+8.	Application foreground detection.
+9.	Battery monitoring and attribution.
+10.	Battery health estimation.
+11.	Network monitoring.
+12.	USB monitoring.
+13.	Charging/discharging session monitoring.
+14.	Floating timer.
+15.	Floating information window.
+16.	Backup and restoration.
+17.	Required Gradle configuration.
+18.	Required dependencies.
+19.	README documentation.
+20.	Build instructions.
+The ZIP must contain the complete editable source project, not merely an APK.
+74. Compilation and Quality Assurance
+Before delivering the project:
+•	Compile the complete application.
+•	Fix Kotlin compilation errors.
+•	Verify dependency resolution.
+•	Verify application installation and launch.
+•	Verify database creation.
+•	Verify database operations.
+•	Verify permission setup.
+•	Test foreground application detection.
+•	Test single-application attribution.
+•	Test screen-off boundary handling.
+•	Test hourly and daily aggregation.
+•	Test custom date ranges.
+•	Test battery sampling.
+•	Test battery attribution.
+•	Test battery-health estimation.
+•	Test charging/discharging detection.
+•	Test two-minute logical session continuation.
+•	Test Network statistics.
+•	Test USB insertion and removal tracking.
+•	Test CSV export.
+•	Test floating timer and all four modes.
+•	Test floating information window.
+•	Test automatic and manual refresh.
+•	Test backup and restoration.
+•	Test selective history deletion.
+•	Test monitoring recovery.
+Use actual Android measurements wherever possible.
+Do not rely exclusively on manually inserted demonstration values.
+Where a feature requires a device capability, Android permission or hardware API that is unavailable, display the limitation clearly rather than presenting fabricated functionality.
+The final ZIP must contain a complete, buildable and functional application.
+ 
+PART 20 — FINAL PRODUCT DEFINITION
+75. Supreme ON: Unified Device Intelligence Platform
+Supreme ON must provide comprehensive answers to the following questions.
+Application Usage
+•	How much time do I spend using my phone?
+•	Which applications do I use most?
+•	How much time does each application receive?
+•	During which hours do I use my phone most?
+Battery and Energy
+•	Which applications consume the most estimated battery energy?
+•	How much battery does the entire device consume?
+•	How much energy does the device consume?
+•	What is the estimated remaining battery capacity?
+•	How efficiently does the battery perform?
+•	How long can the device operate under measured usage conditions?
+Network
+•	Which applications consume the most data?
+•	How much Wi-Fi data do I consume?
+•	How much mobile data do I consume?
+•	How does network consumption change over time?
+Devices and Charging
+•	Which USB devices have I connected?
+•	How often do I connect each device?
+•	How long does each device remain connected?
+•	How have charging and discharging sessions progressed?
+•	How does battery behavior differ between screen-on and screen-off operation?
+Historical Intelligence
+•	How have my usage patterns changed over days, months and years?
+•	Which applications have increased their usage?
+•	How has my estimated battery health changed?
+•	What are my historical charging and discharging patterns?
+•	How much network data have I consumed over different periods?
+All these questions must be answered through accurate data collection, transparent calculations, permanent historical storage and detailed analytics.
+Final Objective:
+Build Supreme ON as a unified, premium, lightweight and comprehensive Android device-intelligence platform that combines application usage monitoring, screen-time analytics, battery intelligence, battery health estimation, network monitoring, USB device tracking and charging/discharging analysis into one highly polished application.
+The final product must prioritize technical accuracy, reliability, performance, efficient resource utilization, privacy and exceptional user experience.
+

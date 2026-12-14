@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Supreme ON</string>
+    <string name="accessibility_desc">Tracks active foreground application transitions to compute accurate screen-on time and battery attribution without capturing screen content.</string>
+</resources>
