@@ -1,53 +1,8 @@
 package com.example.data.db
 
-import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
-
-object NetworkTotalsSource {
-    /** Daily totals came directly from NetworkStatsManager.querySummaryForDevice(). */
-    const val OS_DEVICE_SUMMARY = "OS_DEVICE_SUMMARY"
-    /** Daily totals use OS per-UID NetworkStats summaries because device summary was unavailable. */
-    const val OS_UID_FALLBACK = "OS_UID_FALLBACK"
-    /** At least one transport uses querySummaryForDevice(); the other may use UID fallback. */
-    const val OS_MIXED_SUMMARY = "OS_MIXED_SUMMARY"
-    /** Daily totals are rolled up from persisted per-hour OS snapshots. */
-    const val HOURLY_ROLLUP = "HOURLY_ROLLUP"
-
-    fun isOsAuthoritative(source: String?): Boolean =
-        source == OS_DEVICE_SUMMARY || source == OS_MIXED_SUMMARY || source == OS_UID_FALLBACK
-
-    /**
-     * Resolves one transport's daily value without allowing a weaker UID fallback to replace a
-     * previously saved whole-device summary. A fresh device summary always upgrades the value.
-     */
-    fun resolveDailyTransportSnapshot(
-        freshBytes: Long?,
-        deviceSummaryAvailable: Boolean,
-        previousBytes: Long?,
-        previousSource: String?
-    ): Pair<Long?, String> {
-        if (deviceSummaryAvailable && freshBytes != null) {
-            return freshBytes.coerceAtLeast(0L) to OS_DEVICE_SUMMARY
-        }
-        if (freshBytes != null && previousSource != OS_DEVICE_SUMMARY && previousSource != OS_MIXED_SUMMARY) {
-            return freshBytes.coerceAtLeast(0L) to OS_UID_FALLBACK
-        }
-        if (previousBytes != null && isOsAuthoritative(previousSource)) {
-            return previousBytes.coerceAtLeast(0L) to (previousSource ?: OS_UID_FALLBACK)
-        }
-        if (freshBytes != null) return freshBytes.coerceAtLeast(0L) to OS_UID_FALLBACK
-        return previousBytes to (previousSource ?: HOURLY_ROLLUP)
-    }
-
-    /** One transport has a single pair-level provenance; mixed directions use the safer grade. */
-    fun combineDirectionSources(rxSource: String, txSource: String): String = when {
-        rxSource == txSource -> rxSource
-        isOsAuthoritative(rxSource) || isOsAuthoritative(txSource) -> OS_MIXED_SUMMARY
-        else -> HOURLY_ROLLUP
-    }
-}
 
 object MeasurementQuality {
     const val MEASURED = "MEASURED"
@@ -153,9 +108,7 @@ data class RawBatterySampleEntity(
     val powerSource: String,
     val isScreenOn: Boolean,
     val foregroundPackage: String?,
-    val gapBeforeMs: Long = 0L,
-    /** This sample's incoming interval is represented by an exact screen-off charge-counter boundary delta. */
-    @ColumnInfo(defaultValue = "0") val excludeMahFromAttribution: Boolean = false
+    val gapBeforeMs: Long = 0L
 )
 
 @Entity(
@@ -188,14 +141,10 @@ data class HourlyAppAggregateEntity(
     val mobileRxBytes: Long?,
     val mobileTxBytes: Long?,
     val measurementQuality: String = MeasurementQuality.ESTIMATED,
-    // Schema-alignment columns shared with recovered hourly app rows. These remain null for M.
-    val updatedAtMs: Long? = null,
-    val estimateConfidence: Double? = null,
-    val estimateSourceTier: String? = null,
-    val estimateModelVersion: Int? = null,
-    val estimatedAtMs: Long? = null,
-    // Null for M: interval provenance is maintained only for recovered H contributions.
-    val foregroundIntervalsCompact: String? = null
+    val isSealed: Boolean = false,
+    val confidence: Double = 1.0,
+    val sourceTier: String = MeasurementQuality.MEASURED,
+    val updatedAtMs: Long = 0L
 )
 
 @Entity(
@@ -228,15 +177,10 @@ data class HourlyDeviceAggregateEntity(
     val mobileRxBytes: Long?,
     val mobileTxBytes: Long?,
     val quality: String = MeasurementQuality.MEASURED,
-    // Schema-alignment columns shared with recovered hourly device rows. These remain null for M.
-    val updatedAtMs: Long? = null,
-    val osScreenOnMs: Long? = null,
-    val estimateConfidence: Double? = null,
-    val estimateModelVersion: Int? = null,
-    val estimatedAtMs: Long? = null,
-    // Null for M: exact H interval provenance lives beside recovered contributions.
-    val screenOnIntervalsCompact: String? = null,
-    val screenOffIntervalsCompact: String? = null
+    val isSealed: Boolean = false,
+    val osScreenOnMs: Long = 0L,
+    val confidence: Double = 1.0,
+    val updatedAtMs: Long = 0L
 )
 
 @Entity(
@@ -265,13 +209,7 @@ data class DailyAggregateEntity(
     val wifiTxBytes: Long?,
     val mobileRxBytes: Long?,
     val mobileTxBytes: Long?,
-    val usbConnectionsCount: Int,
-    /** Overall provenance summary for compatibility; separate from hourly distribution. */
-    val networkTotalsSource: String = NetworkTotalsSource.HOURLY_ROLLUP,
-    val networkTotalsUpdatedAtMs: Long? = null,
-    /** Independent provenance prevents a temporary fallback for one transport downgrading the other. */
-    val wifiNetworkTotalsSource: String = NetworkTotalsSource.HOURLY_ROLLUP,
-    val mobileNetworkTotalsSource: String = NetworkTotalsSource.HOURLY_ROLLUP
+    val usbConnectionsCount: Int
 )
 
 @Entity(
@@ -299,15 +237,6 @@ data class BatterySessionEntity(
     val screenOffMs: Long,
     val screenOnMah: Double?,
     val screenOffMah: Double?,
-    /** Exact screen-off charge-counter delta reserved at the OFF/ON boundary; never re-integrated from samples. */
-    @ColumnInfo(defaultValue = "0.0")
-    val screenOffBoundaryMah: Double = 0.0,
-    /** Screen-OFF duration represented by the reserved boundary mAh amount. */
-    @ColumnInfo(defaultValue = "0")
-    val screenOffBoundaryDurationMs: Long = 0L,
-    /** True even when a valid boundary pair measured exactly 0 mAh. */
-    @ColumnInfo(defaultValue = "0")
-    val screenOffBoundaryCaptured: Boolean = false,
     val screenOnEnergyJ: Double?,
     val screenOffEnergyJ: Double?,
     val powerSource: String,
@@ -332,7 +261,11 @@ data class BatterySessionEntity(
     val estimatedCapacityMah: Double? = null,
     val eligibilityReason: String = "",
     val compressedProfileJson: String = "",
-    val isFinalized: Boolean = false
+    val isFinalized: Boolean = false,
+    val boundaryScreenOffMah: Double? = null,
+    val boundaryScreenOffEnergyJ: Double? = null,
+    val screenOffMahUnavailable: Boolean = false,
+    val screenOffIntervalCount: Int = 0
 )
 
 @Entity(
@@ -664,6 +597,34 @@ data class MeasuredCoverageHourEntity(
 )
 
 @Entity(
+    tableName = "recovered_coverage_hours",
+    indices = [Index(value = ["localDate"])]
+)
+data class RecoveredCoverageHourEntity(
+    @PrimaryKey val hourStartEpoch: Long,
+    val localDate: String,
+    val recoveredScreenIntervalsCompact: String = "",
+    val recoveredScreenOffIntervalsCompact: String = "",
+    val updatedAtMs: Long = 0L
+)
+
+@Entity(
+    tableName = "recovered_app_coverage_hours",
+    primaryKeys = ["packageName", "hourStartEpoch"],
+    indices = [
+        Index(value = ["localDate"]),
+        Index(value = ["hourStartEpoch"])
+    ]
+)
+data class RecoveredAppCoverageHourEntity(
+    val packageName: String,
+    val hourStartEpoch: Long,
+    val localDate: String,
+    val recoveredIntervalsCompact: String = "",
+    val updatedAtMs: Long = 0L
+)
+
+@Entity(
     tableName = "recovered_hourly_app_screen",
     indices = [
         Index(value = ["packageName", "hourStartEpoch"], unique = true),
@@ -682,27 +643,24 @@ data class RecoveredHourlyAppScreenEntity(
     val dayOfMonth: Int,
     val hourOfDay: Int,
     val totalForegroundMs: Long,
+    val onBatteryForegroundMs: Long = 0L,
+    val chargingForegroundMs: Long = 0L,
     val sessionCount: Int,
-    val source: String = MeasurementQuality.RECOVERED,
-    val updatedAtMs: Long = 0L,
-    // Full-mode H schema: recovered duration/session metrics plus measured-schema equivalents.
-    // Null means the metric is not available; it must not be mistaken for a measured zero.
-    val onBatteryForegroundMs: Long? = null,
-    val chargingForegroundMs: Long? = null,
-    val launchCount: Int? = null,
+    val launchCount: Int = 0,
     val attributedMah: Double? = null,
     val attributedEnergyJ: Double? = null,
     val wifiRxBytes: Long? = null,
     val wifiTxBytes: Long? = null,
     val mobileRxBytes: Long? = null,
     val mobileTxBytes: Long? = null,
-    val estimateConfidence: Double? = null,
-    val estimateSourceTier: String? = null,
-    val estimateModelVersion: Int? = null,
-    val estimatedAtMs: Long? = null,
-    // Exact recovered foreground intervals in this app/hour; null denotes legacy/unknown coverage.
-    val foregroundIntervalsCompact: String? = null
-)
+    val measurementQuality: String = MeasurementQuality.RECOVERED,
+    val isSealed: Boolean = false,
+    val confidence: Double = 0.0,
+    val sourceTier: String = EstimationSourceTiers.RECOVERY_MODEL,
+    val updatedAtMs: Long = 0L
+) {
+    val source: String get() = measurementQuality
+}
 
 @Entity(
     tableName = "recovered_hourly_device_screen",
@@ -721,10 +679,6 @@ data class RecoveredHourlyDeviceScreenEntity(
     val hourOfDay: Int,
     val screenOnMs: Long,
     val screenOffMs: Long,
-    val source: String = MeasurementQuality.RECOVERED,
-    val updatedAtMs: Long = 0L,
-    val osScreenOnMs: Long = 0L,
-    // Full-mode H schema: recovered screen metrics plus measured-device metric equivalents.
     val wholeDeviceDischargeMah: Double? = null,
     val screenOnDischargeMah: Double? = null,
     val screenOffDischargeMah: Double? = null,
@@ -737,13 +691,14 @@ data class RecoveredHourlyDeviceScreenEntity(
     val wifiTxBytes: Long? = null,
     val mobileRxBytes: Long? = null,
     val mobileTxBytes: Long? = null,
-    val estimateConfidence: Double? = null,
-    val estimateModelVersion: Int? = null,
-    val estimatedAtMs: Long? = null,
-    // Exact recovered device screen intervals; null denotes legacy/unknown coverage.
-    val screenOnIntervalsCompact: String? = null,
-    val screenOffIntervalsCompact: String? = null
-)
+    val quality: String = MeasurementQuality.RECOVERED,
+    val isSealed: Boolean = false,
+    val osScreenOnMs: Long = 0L,
+    val confidence: Double = 0.0,
+    val updatedAtMs: Long = 0L
+) {
+    val source: String get() = quality
+}
 
 @Entity(
     tableName = "recovered_daily_screen",
@@ -1144,6 +1099,10 @@ data class BatterySessionCheckpointEntity(
     val pendingRunOffPowerSum: Double = 0.0,
     val pendingRunOffPowerCount: Int = 0,
     val pendingRunPeakCurrentMa: Double? = null,
+    val boundaryScreenOffMah: Double? = null,
+    val boundaryScreenOffEnergyJ: Double? = null,
+    val screenOffMahUnavailable: Boolean = false,
+    val screenOffIntervalCount: Int = 0,
     val updatedAtMs: Long = 0L
 ) {
     companion object {

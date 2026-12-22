@@ -170,9 +170,11 @@ fun NetworkOverviewHeroCard(
     val dirSum = (safeRx + safeTx).coerceAtLeast(1L)
     val dlFraction = if (safeRx + safeTx > 0L) (safeRx.toFloat() / dirSum.toFloat()).coerceIn(0f, 1f) else 0.5f
 
-    // Tethering is a subset of the whole-device transport totals, not an independent share.
+    // Tethering is a subset of totalWifi/totalMobile (UID_TETHERING), so show exclusive shares cleanly
+    val onDeviceBytes = (safeCombined - totalTetheringBytes).coerceAtLeast(0L)
     val wifiShare = if (safeCombined > 0L) ((totalWifiBytes ?: 0L).toFloat() / safeCombined.toFloat()).coerceIn(0f, 1f) else 0f
     val mobShare = if (safeCombined > 0L) ((totalMobileBytes ?: 0L).toFloat() / safeCombined.toFloat()).coerceIn(0f, 1f) else 0f
+    val tetherShare = if (safeCombined > 0L) (totalTetheringBytes.toFloat() / safeCombined.toFloat()).coerceIn(0f, 1f) else 0f
 
     GuruHeroCard(
         accent = tc.networkTotal,
@@ -291,6 +293,12 @@ fun NetworkOverviewHeroCard(
                 color = tc.mobile,
                 modifier = Modifier.weight(1f)
             )
+            CompactShareChip(
+                label = "Tether",
+                pct = (tetherShare * 100f).roundToInt(),
+                color = tc.amber,
+                modifier = Modifier.weight(1f)
+            )
         }
 
         Spacer(Modifier.height(8.dp))
@@ -309,7 +317,7 @@ fun NetworkOverviewHeroCard(
             )
             if (totalTetheringBytes > 0L) {
                 Text(
-                    text = "Hotspot ${TimeAndFormatUtils.formatBytes(totalTetheringBytes)} included",
+                    text = "Apps ${TimeAndFormatUtils.formatBytes(onDeviceBytes)}",
                     style = MonoValueSmall.copy(fontSize = 10.sp),
                     color = tc.textMuted,
                     maxLines = 1,
@@ -417,9 +425,9 @@ fun NetworkTransportAndTetheringCard(
         val tetherNote = when {
             tetherTot <= 0L -> "No hotspot / tethering traffic in selected range"
             (tetherWifiRx + tetherWifiTx) > 0L && (tetherMobRx + tetherMobTx) > 0L ->
-                "Included in transport totals • Mobile ${TimeAndFormatUtils.formatBytes(tetherMobRx + tetherMobTx)} • Wi-Fi ${TimeAndFormatUtils.formatBytes(tetherWifiRx + tetherWifiTx)}"
-            (tetherMobRx + tetherMobTx) > 0L -> "Included in Mobile Data total"
-            else -> "Included in Wi-Fi total"
+                "Mobile ${TimeAndFormatUtils.formatBytes(tetherMobRx + tetherMobTx)} • Wi-Fi ${TimeAndFormatUtils.formatBytes(tetherWifiRx + tetherWifiTx)}"
+            (tetherMobRx + tetherMobTx) > 0L -> "Via Mobile Data hotspot/tether"
+            else -> "Via Wi-Fi tethering"
         }
         TransportBreakdownRow(
             icon = Icons.Filled.Router,
@@ -428,7 +436,7 @@ fun NetworkTransportAndTetheringCard(
             totalBytes = tetherTot,
             rxBytes = tetherRx,
             txBytes = tetherTx,
-            shareFraction = null,
+            shareFraction = (tetherTot.toFloat() / denom.toFloat()).coerceIn(0f, 1f),
             detailNote = tetherNote
         )
     }
@@ -442,7 +450,7 @@ private fun TransportBreakdownRow(
     totalBytes: Long?,
     rxBytes: Long?,
     txBytes: Long?,
-    shareFraction: Float?,
+    shareFraction: Float,
     detailNote: String?
 ) {
     val tc = LocalTelemetryColors.current
@@ -482,19 +490,15 @@ private fun TransportBreakdownRow(
                         style = MonoValueSmall.copy(fontSize = 10.5.sp),
                         color = tc.textMuted
                     )
-                    if (shareFraction != null) {
-                        Text(
-                            text = "${(shareFraction * 100f).roundToInt()}%",
-                            style = MonoValueSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = accent
-                        )
-                    }
+                    Text(
+                        text = "${(shareFraction * 100f).roundToInt()}%",
+                        style = MonoValueSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = accent
+                    )
                 }
             }
         }
-        if (shareFraction != null) {
-            BatteryProgressBar(fraction = shareFraction, accent = accent, heightDp = 5)
-        }
+        BatteryProgressBar(fraction = shareFraction, accent = accent, heightDp = 5)
         if (!detailNote.isNullOrBlank()) {
             Text(
                 text = detailNote,

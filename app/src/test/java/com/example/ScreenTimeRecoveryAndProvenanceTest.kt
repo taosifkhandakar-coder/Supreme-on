@@ -361,7 +361,7 @@ class ScreenTimeRecoveryAndProvenanceTest {
             hourOfDay = 14,
             totalForegroundMs = 20 * 60_000L,
             sessionCount = 2,
-            source = MeasurementQuality.RECOVERED,
+            measurementQuality = MeasurementQuality.RECOVERED,
             updatedAtMs = h14
         )
         val existingDev = RecoveredHourlyDeviceScreenEntity(
@@ -373,7 +373,7 @@ class ScreenTimeRecoveryAndProvenanceTest {
             hourOfDay = 14,
             screenOnMs = 25 * 60_000L,
             screenOffMs = 5 * 60_000L,
-            source = MeasurementQuality.RECOVERED,
+            quality = MeasurementQuality.RECOVERED,
             updatedAtMs = h14,
             osScreenOnMs = 25 * 60_000L
         )
@@ -454,7 +454,7 @@ class ScreenTimeRecoveryAndProvenanceTest {
             hourOfDay = 15,
             totalForegroundMs = 15 * 60_000L,
             sessionCount = 1,
-            source = MeasurementQuality.RECOVERED,
+            measurementQuality = MeasurementQuality.RECOVERED,
             updatedAtMs = h15
         )
         val existingDev = RecoveredHourlyDeviceScreenEntity(
@@ -466,7 +466,7 @@ class ScreenTimeRecoveryAndProvenanceTest {
             hourOfDay = 15,
             screenOnMs = 15 * 60_000L,
             screenOffMs = 0L,
-            source = MeasurementQuality.RECOVERED,
+            quality = MeasurementQuality.RECOVERED,
             updatedAtMs = h15,
             osScreenOnMs = 15 * 60_000L
         )

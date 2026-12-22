@@ -29,7 +29,6 @@ import com.example.data.db.ExternalPowerEventEntity
 import com.example.data.db.HourlyAppAggregateEntity
 import com.example.data.db.HourlyDeviceAggregateEntity
 import com.example.data.db.MeasurementQuality
-import com.example.data.db.NetworkTotalsSource
 import com.example.data.db.MonitoringEventEntity
 import com.example.data.db.PowerSources
 import com.example.data.db.RawBatterySampleEntity
@@ -183,8 +182,7 @@ class SupremeMonitoringService : Service() {
     private var lastTempAlertMs: Long = 0L
     private var lastNetworkSyncMs: Long = 0L
     private var lastNetworkSyncedDate: String = ""
-    private var lastNetworkDailyBackfillAtMs: Long = 0L
-    private var lastNetworkHourlyBackfillAtMs: Long = 0L
+    private var lastUsageEventsReconcileMs: Long = 0L
     private var lastTrueBatteryCollectMs: Long = 0L
     private var lastKnownUsageAccessGranted: Boolean = false
     private var lastAutoRecoveryMs: Long = 0L
@@ -327,6 +325,7 @@ class SupremeMonitoringService : Service() {
         isScreenOn = pm?.isInteractive ?: true
         screenStateStartMs = System.currentTimeMillis()
         lastScreenOffAccountedMs = if (isScreenOn) 0L else screenStateStartMs
+        lastUsageEventsReconcileMs = 0L
         chargingWakeLock = pm?.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SupremeON:ChargingTelemetryWakeLock"
@@ -343,6 +342,9 @@ class SupremeMonitoringService : Service() {
         }
         appContainer.telemetryBus.restoreQuiesceHandler = { restoreBlock ->
             performBackupQuiesceAndSnapshot(restoreBlock, reloadSettingsOnResume = true)
+        }
+        appContainer.telemetryBus.historyResetHandler = { category, loDate, hiDate, resetNow ->
+            resetInMemoryStateAfterDelete(category, loDate, hiDate, resetNow)
         }
         appContainer.telemetryBus.mobileWarningPreviewHandler = { deltaBytes, cycleUsed, todayMobile, remaining, side ->
             mobileWarningOverlay.show(
@@ -407,6 +409,10 @@ class SupremeMonitoringService : Service() {
             runCatching { collectBatterySample(initNow, forceEvent = true) }
             runCatching { syncLiveForegroundApp(initNow) }
             runCatching { refreshNetworkAndTodayCounters() }
+            runCatching {
+                // A2: Run post-restart reconciliation even when Accessibility is enabled (gap-only & idempotent)
+                reconcileUsageEventsIfRestricted(forceEvenWithAccessibility = true)
+            }
             // Part B: Automatic startup screen-time recovery (non-blocking, runs under aggregation lock)
             lastKnownUsageAccessGranted = PermissionChecker.hasUsageAccess(this@SupremeMonitoringService)
             if (lastKnownUsageAccessGranted) {
@@ -649,6 +655,13 @@ class SupremeMonitoringService : Service() {
         val cp = runCatching {
             appContainer.settingsStore.readOpenTrackingCheckpoints()
         }.getOrDefault(com.example.data.prefs.SettingsStore.OpenTrackingCheckpoints())
+        val savedCursor = runCatching {
+            appContainer.settingsStore.readLastUsageEventsReconcileMs()
+        }.getOrDefault(0L)
+        if (savedCursor > 0L) {
+            lastUsageEventsReconcileMs = savedCursor
+        }
+
         // A3: Recover interrupted open foreground app session using gap-only insert (never inventing energy/charge state)
         if (cp.fgPackage.isNotBlank() && cp.fgStartMs > 0L && cp.fgAliveMs > cp.fgStartMs && currentSettings.foregroundTrackingEnabled) {
             val boundedFgEnd = minOf(cp.fgAliveMs, nowInit)
@@ -715,6 +728,15 @@ class SupremeMonitoringService : Service() {
         )
 
         val r0 = readHardwareBattery(nowInit)
+        if (!screenCurrentlyOn) {
+            screenOffStartChargeUah = r0.chargeCounterUah
+            screenOffStartLevelPct = r0.levelPct
+            screenOffHadCharging = r0.isCharging
+        } else {
+            screenOffStartChargeUah = null
+            screenOffStartLevelPct = null
+            screenOffHadCharging = false
+        }
         val currentDir = SessionContinuityEngine.resolveChargingDirection(
             batteryStatus = r0.statusInt,
             powerSource = r0.powerSource,
@@ -1088,6 +1110,7 @@ class SupremeMonitoringService : Service() {
                 try {
                     val loopNow = System.currentTimeMillis()
                     if (isScreenOn) {
+                        reconcileUsageEventsIfRestricted()
                         appContainer.aggregationEngine.runAggregation()
                         refreshNetworkAndTodayCounters(forceNetworkRead = false)
                         reloadTodayCommittedCache()
@@ -1162,10 +1185,81 @@ class SupremeMonitoringService : Service() {
         }
     }
 
-    // Historical UsageEvents are recovered only by ScreenTimeRecoveryEngine into recovered_* tables.
-    // Do not insert them into raw_foreground_sessions: doing so promoted OS-reconstructed history into
-    // the measured hourly aggregates and could make Complete mode show unmeasured time (and Full mode
-    // double-count it when a recovery pass had already persisted the same interval).
+    /**
+     * Reconciles missed foreground app intervals strictly >= installEpochMs from UsageEvents.
+     * - Persists cursor in DataStore (A2) so gaps across restarts are repaired even with Accessibility on.
+     * - Uses a 2-minute rolling overlap window + gap-only @Transaction inserts (A4) so live data wins.
+     * - Never invents charging state, mAh, or energy on reconciled rows (A5).
+     */
+    private suspend fun reconcileUsageEventsIfRestricted(forceEvenWithAccessibility: Boolean = false) {
+        if (!currentSettings.foregroundTrackingEnabled) return
+        if (!PermissionChecker.hasUsageAccess(this)) return
+        val a11yEnabled = PermissionChecker.isAccessibilityServiceEnabled(this)
+        if (!forceEvenWithAccessibility && activeFgPackage != null && a11yEnabled) return
+        val now = System.currentTimeMillis()
+        val installMs = appContainer.settingsStore.ensureInstallTimestamp()
+        val persistedCursor = if (lastUsageEventsReconcileMs > 0L) {
+            lastUsageEventsReconcileMs
+        } else {
+            runCatching { appContainer.settingsStore.readLastUsageEventsReconcileMs() }.getOrDefault(0L)
+        }
+        // Historical backfill before monitoring started (or after Delete All Complete Data) belongs
+        // strictly in Recovered (H), NEVER as PARTIAL rows in Measured (M).
+        if (persistedCursor <= 0L) {
+            lastUsageEventsReconcileMs = now
+            runCatching { appContainer.settingsStore.updateLastUsageEventsReconcileMs(now) }
+            return
+        }
+        val baseSince = persistedCursor
+        val overlapMs = 2 * 60_000L
+        val since = maxOf(baseSince - overlapMs, installMs)
+        if (now - baseSince < 5_000L && !forceEvenWithAccessibility) return
+
+        // Avoid emitting still-open app that is already being tracked live in memory
+        val confirmedEndPkg = if (activeFgPackage == null && isScreenOn) {
+            appContainer.networkAndUsageReader.queryCurrentForegroundPackage(now)
+        } else null
+        val snapshot = appContainer.networkAndUsageReader.readUsageRecoverySnapshot(
+            sinceMs = since,
+            untilMs = now,
+            confirmedOpenPackageAtEnd = confirmedEndPkg,
+            isScreenOnAtEnd = isScreenOn
+        )
+        val intervals = snapshot.appIntervals
+        val usageDao = appContainer.database.usageDao()
+
+        // A1/A4: In Usage-Access-only mode or post-restart gap, insert strictly uncovered gaps with null energy/charge split
+        if (intervals.isNotEmpty() && (!a11yEnabled || forceEvenWithAccessibility || activeFgPackage == null)) {
+            for (iv in intervals) {
+                val id = appContainer.networkAndUsageReader.resolveAppIdentity(iv.packageName, iv.endTime)
+                usageDao.upsertAppIdentity(id)
+                usageDao.insertForegroundSessionGapOnly(
+                    RawForegroundSessionEntity(
+                        packageName = iv.packageName,
+                        startTime = iv.startTime,
+                        endTime = iv.endTime,
+                        localDate = TimeAndFormatUtils.formatLocalDate(iv.startTime),
+                        hourStartEpoch = TimeAndFormatUtils.startOfLocalHour(iv.startTime),
+                        onBatteryDurationMs = 0L,
+                        chargingDurationMs = 0L,
+                        attributedMah = null,
+                        attributedEnergyJ = null,
+                        sampleCount = 0,
+                        measurementQuality = MeasurementQuality.PARTIAL,
+                        isAggregated = false
+                    )
+                )
+            }
+        }
+        // Advance persisted cursor safely (leave small margin if an app might still be active without close event)
+        val nextCursor = if (intervals.isNotEmpty()) {
+            maxOf(baseSince, intervals.maxOf { it.endTime })
+        } else {
+            maxOf(baseSince, now - if (a11yEnabled) 15_000L else 0L)
+        }
+        lastUsageEventsReconcileMs = nextCursor
+        runCatching { appContainer.settingsStore.updateLastUsageEventsReconcileMs(nextCursor) }
+    }
 
     /**
      * Strictly read-only refresh triggered by Global Refresh button or UI Auto-Refresh:
@@ -1281,6 +1375,92 @@ class SupremeMonitoringService : Service() {
         runCatching { reloadTodayCommittedCache() }
         publishLiveCountersTick(now)
         publishHealthStatus()
+    }
+
+    /**
+     * Resets in-memory live tracking accumulators and DataStore checkpoints immediately after
+     * a user-initiated delete so pre-delete screen-on / foreground / battery time can never
+     * reappear inside Measured (M) or double-count alongside Recovered (H).
+     */
+    private suspend fun resetInMemoryStateAfterDelete(
+        category: String,
+        loDate: String,
+        hiDate: String,
+        now: Long
+    ) = stateMutex.withLock {
+        val todayStr = TimeAndFormatUtils.todayLocalDate(now)
+        val coversToday = loDate <= todayStr && todayStr <= hiDate
+        val isComplete = category == "COMPLETE"
+        val resetScreen = isComplete || (category == "SCREEN_TIME" && coversToday)
+        val resetApp = isComplete || (category == "APP_USAGE" && coversToday)
+        val resetBat = isComplete || (category == "BATTERY" && coversToday)
+
+        if (isComplete || resetScreen || resetApp) {
+            lastUsageEventsReconcileMs = now
+            runCatching { appContainer.settingsStore.updateLastUsageEventsReconcileMs(now) }
+        }
+        if (resetScreen) {
+            screenStateStartMs = now
+            lastScreenOffAccountedMs = if (isScreenOn) 0L else now
+            cachedTodayCommittedScreenOnMs = 0L
+        }
+        if (resetApp) {
+            activeFgStartMs = if (isScreenOn && activeFgPackage != null) now else 0L
+            activeFgMah = 0.0
+            activeFgEnergyJ = 0.0
+            activeFgOnBatteryMs = 0L
+            activeFgChargingMs = 0L
+            lastFgTickMs = if (activeFgStartMs > 0L) now else 0L
+            lastClosedFgEndMs = now
+            cachedTodayCommittedAppFgMs = 0L
+            cachedTodayCommittedAppOnBatMs = 0L
+            cachedTodayCommittedAppMah = 0.0
+            cachedTodayCommittedAppEnergyJ = 0.0
+            cachedCurAppCommittedFgMs = 0L
+            cachedCurAppCommittedOnBatMs = 0L
+            cachedCurAppCommittedMah = 0.0
+            cachedCurAppCommittedEnergyJ = 0.0
+            cachedCurAppCommittedSamples = 0
+        }
+        if (resetBat) {
+            activeSession = null
+            activeSessionCheckpoint = null
+            activeSessionTailSamples.clear()
+            segmentBaseDurationMs = 0L
+            segmentStartMs = 0L
+            segmentBaseDeltaMah = 0.0
+            segmentStartChargeMah = null
+            lastSampleTimestampMs = 0L
+            lastSamplePowerW = null
+            lastSampleCurrentMicroAmps = null
+            dischargePowerLedger = DischargePowerLedger()
+            cachedTodayCommittedDevDischargeMah = 0.0
+            cachedTodayCommittedDevTotalEnergyJ = 0.0
+            todayLiveDischargeMah = 0.0
+            todayLiveDischargeEnergyJ = 0.0
+            todayScreenOnEnergyJ = 0.0
+            todayScreenOnCoveredMs = 0L
+            todayScreenOnValidIntervals = 0
+        }
+        if (resetScreen || resetApp) {
+            runCatching {
+                appContainer.settingsStore.updateOpenTrackingCheckpoints(
+                    screenStartMs = if (isScreenOn && currentSettings.screenTimeTrackingEnabled) now else 0L,
+                    screenAliveMs = if (isScreenOn && currentSettings.screenTimeTrackingEnabled) now else 0L,
+                    fgPackage = if (resetApp) null else activeFgPackage,
+                    fgStartMs = if (resetApp) 0L else activeFgStartMs,
+                    fgAliveMs = if (resetApp) 0L else lastFgTickMs
+                )
+            }
+        }
+        appContainer.telemetryBus.resetLiveCountersForDelete(
+            todayDate = todayStr,
+            resetScreenTime = resetScreen,
+            resetAppUsage = resetApp,
+            resetBattery = resetBat
+        )
+        runCatching { reloadTodayCommittedCache() }
+        publishLiveCountersTick(now)
     }
 
     private suspend fun reloadTodayCommittedCache() {
@@ -1492,9 +1672,8 @@ class SupremeMonitoringService : Service() {
 
     private suspend fun handleScreenOffLocked(now: Long, triggerAsyncPostSync: Boolean = true) {
         if (!isScreenOn) return
-        // Flush the trailing screen-on battery interval into the focused app BEFORE closing it
-        val finalOnBoundaryReading = if (
-            currentSettings.batteryMonitoringEnabled &&
+        // Flush the trailing screen-on battery interval unconditionally (even < 500ms) so brief ON drain never leaks into OFF.
+        if (currentSettings.batteryMonitoringEnabled &&
             activeSession != null &&
             lastSampleTimestampMs > 0L &&
             now > lastSampleTimestampMs
@@ -1504,14 +1683,25 @@ class SupremeMonitoringService : Service() {
                 forceEvent = false,
                 broadcastDirectionHint = null,
                 syncScreenStateFromPm = false,
-                // Keep a persisted sample exactly at the screen-off boundary, even for short
-                // trailing intervals, so the next wake sample has an unambiguous OFF gap.
                 persistRawSample = true
             )
-        } else null
-        // Reuse the exact reading persisted as the last ON sample, so the boundary charge value
-        // is identical to the sample that closes the screen-ON interval.
-        val reading = finalOnBoundaryReading ?: readHardwareBattery(now)
+        }
+        // Capture final screen-on battery reading before stopping
+        val reading = readHardwareBattery(now)
+        // Persist an explicit screen-OFF boundary anchor sample so [offBoundary, ...] is owned by OFF.
+        activeSession?.takeIf { currentSettings.batteryMonitoringEnabled }?.let { sess ->
+            val anchorTs = maxOf(now, lastSampleTimestampMs + 1L)
+            persistBoundaryAnchorSampleLocked(
+                session = sess,
+                reading = reading,
+                timestampMs = anchorTs,
+                sampleIsScreenOn = false
+            )
+            lastSampleTimestampMs = anchorTs
+            lastSampleChargeUah = reading.chargeCounterUah
+            lastSamplePowerW = reading.powerWatts
+            lastSampleCurrentMicroAmps = reading.currentMicroAmps
+        }
 
         // 1. Close active app interval
         closeActiveForegroundIntervalLocked(now)
@@ -1624,188 +1814,54 @@ class SupremeMonitoringService : Service() {
             )
         }
 
-        // Reserve the exact OFF-boundary charge delta whenever its two charge readings are valid.
-        // Sample intervals inside that same OFF span are excluded from mAh attribution below.
-        var wakeSampleTimestampMs = now
-        activeSession?.let { sess ->
-            val batteryDao = appContainer.database.batteryDao()
-            val wakeDirection = SessionContinuityEngine.resolveChargingDirection(
-                batteryStatus = reading.statusInt,
-                powerSource = reading.powerSource,
-                currentMicroAmps = reading.currentMicroAmps,
-                currentSessionType = sess.sessionType,
-                broadcastDirectionHint = lastBroadcastDirection
+        // Persist an explicit wake boundary sample (isScreenOn = true) BEFORE flipping live state,
+        // so [lastOffSample, wakeAnchor] uses prevIsScreenOn = false (OFF) and [wakeAnchor, ...] uses true (ON).
+        activeSession?.takeIf { currentSettings.batteryMonitoringEnabled }?.let { sess ->
+            val wakeAnchorTs = maxOf(now, lastSampleTimestampMs + 1L)
+            persistBoundaryAnchorSampleLocked(
+                session = sess,
+                reading = reading,
+                timestampMs = wakeAnchorTs,
+                sampleIsScreenOn = true
             )
-            if (wakeDirection == sess.sessionType) {
-                val coverageStartMs = maxOf(screenStateStartMs, segmentStartMs, sess.startTime)
-                // This check now controls only the energy estimate: mAh always belongs to the
-                // exact pre-OFF/post-ON boundary pair whenever that pair is valid.
-                val hasScreenOffSamples = currentSettings.batteryMonitoringEnabled &&
-                    batteryDao.hasScreenOffSamplesForSessionBetween(sess.id, coverageStartMs, now)
-                val wakeChargeMah = reading.chargeCounterUah?.div(1000.0)
-                val candidateBoundaryOffMah = when {
-                    sess.sessionType != SessionTypes.DISCHARGING -> null
-                    !screenOffHadCharging && sess.startTime <= screenStateStartMs -> boundaryDelta.dischargeMah
-                    segmentStartMs >= screenStateStartMs &&
-                        segmentStartChargeMah != null && wakeChargeMah != null &&
-                        segmentStartChargeMah!! >= wakeChargeMah ->
-                        (segmentStartChargeMah!! - wakeChargeMah).coerceAtLeast(0.0)
-                    else -> null
-                }?.takeIf { it.isFinite() && it >= 0.0 }
-
-                val boundaryApplied = candidateBoundaryOffMah != null
-                val boundaryOffMah = candidateBoundaryOffMah ?: 0.0
-                val sessOffStart = maxOf(screenStateStartMs, lastScreenOffAccountedMs, sess.startTime)
-                val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
-                val nextBoundaryMah = (sess.screenOffBoundaryMah + boundaryOffMah).coerceAtLeast(0.0)
-                val nextBoundaryCaptured = sess.screenOffBoundaryCaptured || boundaryApplied
-                val fallbackTotalMah = addNullable(sess.deltaMah, if (boundaryApplied) boundaryOffMah else null)
-                val wakeTotalMah = SessionContinuityEngine.computeSegmentIsolatedDeltaMah(
-                    baseDeltaMah = segmentBaseDeltaMah,
-                    segmentStartChargeMah = segmentStartChargeMah,
-                    currentChargeMah = wakeChargeMah,
-                    isCharging = sess.sessionType == SessionTypes.CHARGING,
-                    fallbackAccumulatedMah = fallbackTotalMah
-                )
-
-                var updated = sess.copy(
-                    screenOffMs = sess.screenOffMs + remainingOffForSession,
-                    screenOffMah = addNullable(sess.screenOffMah, if (boundaryApplied) boundaryOffMah else null),
-                    screenOffBoundaryMah = nextBoundaryMah,
-                    screenOffBoundaryCaptured = nextBoundaryCaptured,
-                    screenOffBoundaryDurationMs = sess.screenOffBoundaryDurationMs +
-                        if (boundaryApplied) (now - coverageStartMs).coerceAtLeast(0L) else 0L,
-                    deltaMah = wakeTotalMah,
-                    finalChargeMah = wakeChargeMah ?: sess.finalChargeMah,
-                    finalPct = reading.levelPct.coerceAtLeast(0)
-                )
-                if (boundaryApplied) {
-                    val boundaryEnergyJ = if (reading.voltageMv != null && reading.voltageMv > 0) {
-                        boundaryOffMah * (reading.voltageMv / 1000.0) * 3.6
-                    } else null
-                    // If OFF samples exist, their measured energy intervals are already being
-                    // accumulated. Do not also add a whole-interval boundary energy estimate on
-                    // top of those samples. The exact boundary mAh remains authoritative either way.
-                    if (boundaryEnergyJ != null && !hasScreenOffSamples) {
-                        updated = updated.copy(
-                            screenOffEnergyJ = addNullable(updated.screenOffEnergyJ, boundaryEnergyJ),
-                            totalEnergyJ = addNullable(updated.totalEnergyJ, boundaryEnergyJ)
-                        )
-                    }
-                }
-
-                if (currentSettings.batteryMonitoringEnabled) {
-                    val baseCheckpoint = activeSessionCheckpoint?.takeIf {
-                        it.sessionId == sess.id && it.isCharging == (sess.sessionType == SessionTypes.CHARGING)
-                    } ?: loadOrRebuildCheckpointLocked(sess, batteryDao, now)
-                    wakeSampleTimestampMs = if (baseCheckpoint.hasPrevSample) {
-                        maxOf(now, baseCheckpoint.prevTimestamp + 1L)
-                    } else now
-                    val wakeSample = RawBatterySampleEntity(
-                        sessionId = sess.id,
-                        timestamp = wakeSampleTimestampMs,
-                        levelPct = reading.levelPct.coerceAtLeast(0),
-                        chargeCounterUah = reading.chargeCounterUah,
-                        currentMicroAmps = reading.currentMicroAmps,
-                        voltageMv = reading.voltageMv,
-                        powerWatts = reading.powerWatts,
-                        tempTenthsC = reading.tempTenthsC,
-                        isCharging = sess.sessionType == SessionTypes.CHARGING,
-                        powerSource = reading.powerSource,
-                        // The interval ending at this wake sample belongs to screen-OFF. The next
-                        // ordinary sample is screen-ON and therefore starts the ON attribution.
-                        isScreenOn = false,
-                        foregroundPackage = null,
-                        // Skip current-based mAh only when the exact boundary charge delta replaces
-                        // this interval. Energy/power integration remains available to the reducer.
-                        gapBeforeMs = if (boundaryApplied) maxOf(offDurationMs, 1L) else 0L,
-                        excludeMahFromAttribution = boundaryApplied
-                    )
-                    var persistedWakeSample: RawBatterySampleEntity? = null
-                    var nextCheckpoint: BatterySessionCheckpointEntity? = null
-                    appContainer.database.withTransaction {
-                        val insertedId = batteryDao.insertSample(wakeSample)
-                        persistedWakeSample = wakeSample.copy(id = insertedId)
-                        if (boundaryApplied) {
-                            // The exact charge-counter delta owns the whole OFF span, not only
-                            // the final sample interval. Retroactively exclude every OFF sample
-                            // interval in this span, then rebuild so live totals match full scan.
-                            batteryDao.markScreenOffBoundaryIntervalsMahExcluded(
-                                sessionId = sess.id,
-                                startTimeMs = coverageStartMs,
-                                endTimeMs = wakeSampleTimestampMs
-                            )
-                            nextCheckpoint = IncrementalBatteryReducer.rebuildFromSamples(
-                                sessionId = sess.id,
-                                samples = batteryDao.getSamplesForSession(sess.id),
-                                isCharging = sess.sessionType == SessionTypes.CHARGING,
-                                nowMs = wakeSampleTimestampMs
-                            )
-                        } else {
-                            nextCheckpoint = when (val step = IncrementalBatteryReducer.advance(
-                                baseCheckpoint,
-                                persistedWakeSample!!,
-                                nowMs = wakeSampleTimestampMs
-                            )) {
-                                is IncrementalBatteryReducer.StepResult.Updated -> step.checkpoint
-                                is IncrementalBatteryReducer.StepResult.IgnoredDuplicate -> step.checkpoint
-                                is IncrementalBatteryReducer.StepResult.NeedsRebuild -> {
-                                    IncrementalBatteryReducer.rebuildFromSamples(
-                                        sessionId = sess.id,
-                                        samples = batteryDao.getSamplesForSession(sess.id),
-                                        isCharging = sess.sessionType == SessionTypes.CHARGING,
-                                        nowMs = wakeSampleTimestampMs
-                                    )
-                                }
-                            }
-                        }
-                        if (boundaryApplied && nextCheckpoint != null) {
-                            // Rebuild-derived weights exclude every sample interval now owned by
-                            // the boundary pair. Recalculate the two buckets from that clean view
-                            // instead of retaining screenOffMah values accumulated before wake;
-                            // those values may already contain the same OFF sample intervals.
-                            val cleanBreakdown = IncrementalBatteryReducer.toBreakdown(nextCheckpoint!!)
-                            val (cleanScreenOnMah, cleanScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
-                                totalMah = wakeTotalMah,
-                                sampleScreenOnMah = cleanBreakdown.screenOnMah,
-                                sampleScreenOffMah = cleanBreakdown.screenOffMah,
-                                storedScreenOnMah = null,
-                                storedScreenOffMah = null,
-                                screenOnMs = updated.screenOnMs,
-                                screenOffMs = updated.screenOffMs,
-                                screenOffBoundaryMah = nextBoundaryMah,
-                                screenOffBoundaryCaptured = nextBoundaryCaptured,
-                                screenOffBoundaryDurationMs = updated.screenOffBoundaryDurationMs
-                            )
-                            updated = updated.copy(
-                                screenOnMah = cleanScreenOnMah,
-                                screenOffMah = cleanScreenOffMah
-                            )
-                        }
-                        if (boundaryApplied && hasScreenOffSamples && nextCheckpoint != null) {
-                            // Existing OFF samples already own the measured energy for their
-                            // intervals. Add only the newly closed tail (last OFF sample → wake)
-                            // from the rebuilt checkpoint, not another whole-interval estimate.
-                            val wakeTailEnergyJ = (nextCheckpoint!!.activeEnergyJ - baseCheckpoint.activeEnergyJ)
-                                .coerceAtLeast(0.0)
-                            if (wakeTailEnergyJ > 0.0 && wakeTailEnergyJ.isFinite()) {
-                                updated = updated.copy(
-                                    totalEnergyJ = addNullable(updated.totalEnergyJ, wakeTailEnergyJ),
-                                    screenOffEnergyJ = addNullable(updated.screenOffEnergyJ, wakeTailEnergyJ)
-                                )
-                            }
-                        }
-                        updated = updated.copy(sampleCount = updated.sampleCount + 1)
-                        batteryDao.updateSession(updated)
-                        nextCheckpoint?.let { batteryDao.upsertCheckpoint(it) }
-                    }
-                    activeSessionCheckpoint = nextCheckpoint
-                    persistedWakeSample?.let { recordTailSample(it) }
-                } else {
-                    batteryDao.updateSession(updated)
-                }
-                activeSession = updated
+            val sessOffStart = maxOf(screenStateStartMs, lastScreenOffAccountedMs, sess.startTime)
+            val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
+            val nextIntervalCount = sess.screenOffIntervalCount + 1
+            val validBoundary = !screenOffHadCharging && boundaryDelta.dischargeMah != null
+            val nextBoundaryOffMah: Double?
+            val nextBoundaryOffEnergyJ: Double?
+            val nextUnavailable: Boolean
+            if (validBoundary && !sess.screenOffMahUnavailable) {
+                nextBoundaryOffMah = addNullable(sess.boundaryScreenOffMah, boundaryDelta.dischargeMah)
+                nextBoundaryOffEnergyJ = addNullable(sess.boundaryScreenOffEnergyJ, estOffEnergyJ)
+                nextUnavailable = false
+            } else {
+                // Missing charge counter or charging interruption: mark OFF mAh unavailable; never shift to ON.
+                nextBoundaryOffMah = null
+                nextBoundaryOffEnergyJ = null
+                nextUnavailable = true
             }
+            val updated = sess.copy(
+                screenOffMs = sess.screenOffMs + remainingOffForSession,
+                screenOffMah = if (nextUnavailable) null else nextBoundaryOffMah,
+                screenOffEnergyJ = if (nextUnavailable) null else nextBoundaryOffEnergyJ,
+                boundaryScreenOffMah = nextBoundaryOffMah,
+                boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
+                screenOffMahUnavailable = nextUnavailable,
+                screenOffIntervalCount = nextIntervalCount
+            )
+            activeSession = updated
+            appContainer.database.batteryDao().updateSession(updated)
+            activeSessionCheckpoint = activeSessionCheckpoint?.takeIf { it.sessionId == updated.id }?.copy(
+                boundaryScreenOffMah = nextBoundaryOffMah,
+                boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
+                screenOffMahUnavailable = nextUnavailable,
+                screenOffIntervalCount = nextIntervalCount,
+                updatedAtMs = now
+            )?.also { appContainer.database.batteryDao().upsertCheckpoint(it) }
+            lastSampleTimestampMs = wakeAnchorTs
+        } ?: run {
+            lastSampleTimestampMs = now
         }
 
         isScreenOn = true
@@ -1817,7 +1873,6 @@ class SupremeMonitoringService : Service() {
         screenOffStartChargeUah = null
         screenOffStartLevelPct = null
         screenOffHadCharging = false
-        lastSampleTimestampMs = wakeSampleTimestampMs
         lastSampleChargeUah = reading.chargeCounterUah
         lastSamplePowerW = reading.powerWatts
         lastSampleCurrentMicroAmps = reading.currentMicroAmps
@@ -2129,7 +2184,7 @@ class SupremeMonitoringService : Service() {
         now: Long,
         forceEvent: Boolean,
         broadcastDirectionHint: String? = null
-    ): Unit = stateMutex.withLock {
+    ) = stateMutex.withLock {
         collectBatterySampleLocked(
             now = now,
             forceEvent = forceEvent,
@@ -2137,7 +2192,6 @@ class SupremeMonitoringService : Service() {
             syncScreenStateFromPm = true,
             persistRawSample = true
         )
-        Unit
     }
 
     private suspend fun collectBatterySampleLocked(
@@ -2146,8 +2200,8 @@ class SupremeMonitoringService : Service() {
         broadcastDirectionHint: String? = null,
         syncScreenStateFromPm: Boolean = true,
         persistRawSample: Boolean = true
-    ): HardwareBatteryReading? {
-        if (isBackupQuiescing) return null
+    ) {
+        if (isBackupQuiescing) return
         // Guarantee startup continuity recovery has ALWAYS run before any sample (e.g. early ACTION_TRIGGER_SYNC)
         if (!startupRecovered) {
             recoverInterruptedSessionsLocked(now)
@@ -2506,7 +2560,11 @@ class SupremeMonitoringService : Service() {
                             sessionId = session.id,
                             samples = allSamples,
                             isCharging = isChargingDir,
-                            nowMs = now
+                            nowMs = now,
+                            boundaryScreenOffMah = session.boundaryScreenOffMah,
+                            boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
+                            screenOffMahUnavailable = session.screenOffMahUnavailable,
+                            screenOffIntervalCount = session.screenOffIntervalCount
                         )
                     }
                 }
@@ -2633,7 +2691,6 @@ class SupremeMonitoringService : Service() {
                 "Battery temperature exceeded your ${currentSettings.alertHighBatteryTempC.toInt()}°C threshold."
             )
         }
-        return r
     }
 
     private suspend fun finalizeBatterySessionLocked(
@@ -2683,24 +2740,17 @@ class SupremeMonitoringService : Service() {
             ?: session.avgCurrentMa
         val finalScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ ?: session.screenOnEnergyJ
         val finalScreenOffEnergyJ = when {
-            powerBreakdown.screenOffEnergyJ != null && session.screenOffEnergyJ != null ->
-                maxOf(powerBreakdown.screenOffEnergyJ, session.screenOffEnergyJ!!)
+            session.screenOffMahUnavailable -> null
+            session.boundaryScreenOffEnergyJ != null -> session.boundaryScreenOffEnergyJ
             else -> powerBreakdown.screenOffEnergyJ ?: session.screenOffEnergyJ
         }
         val totalSessMah = session.deltaMah
-        val pbOn = powerBreakdown.screenOnMah
-        val pbOff = powerBreakdown.screenOffMah
-        val (finalScreenOnMah, finalScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
-            totalMah = totalSessMah,
-            sampleScreenOnMah = pbOn,
-            sampleScreenOffMah = pbOff,
-            storedScreenOnMah = session.screenOnMah,
-            storedScreenOffMah = session.screenOffMah,
-            screenOnMs = finalScreenOnMs,
-            screenOffMs = finalScreenOffMs,
-            screenOffBoundaryMah = session.screenOffBoundaryMah,
-            screenOffBoundaryCaptured = session.screenOffBoundaryCaptured,
-            screenOffBoundaryDurationMs = session.screenOffBoundaryDurationMs
+        val (finalScreenOnMah, finalScreenOffMah) = BatteryMathEngine.resolveSessionBoundaryMahSplit(
+            totalSessionMah = totalSessMah,
+            sampleScreenOnMah = powerBreakdown.screenOnMah ?: session.screenOnMah,
+            sampleScreenOffMah = powerBreakdown.screenOffMah ?: session.screenOffMah,
+            boundaryScreenOffMah = session.boundaryScreenOffMah,
+            screenOffMahUnavailable = session.screenOffMahUnavailable
         )
 
         val fallbackScreenOffAvgW = BatteryMathEngine.computeAveragePowerWatts(finalScreenOffEnergyJ, finalScreenOffMs)
@@ -3108,8 +3158,6 @@ class SupremeMonitoringService : Service() {
         var tetherMobRx: Long? = null
         var tetherMobTx: Long? = null
         var statsAvail = false
-        var wifiDeviceSummaryAvailable = false
-        var mobileDeviceSummaryAvailable = false
 
         if (currentSettings.networkMonitoringEnabled && now > todayStartMs) {
             val netTotals = appContainer.networkAndUsageReader.readNetworkTotalsInWindow(
@@ -3126,38 +3174,22 @@ class SupremeMonitoringService : Service() {
             tetherMobRx = if (netTotals.statsAvailable) netTotals.tetheringMobileRxBytes else null
             tetherMobTx = if (netTotals.statsAvailable) netTotals.tetheringMobileTxBytes else null
             statsAvail = netTotals.statsAvailable
-            wifiDeviceSummaryAvailable = netTotals.wifiDeviceSummaryAvailable
-            mobileDeviceSummaryAvailable = netTotals.mobileDeviceSummaryAvailable
 
-            // Hourly distribution is written ONLY from hour-bucket OS snapshots. A cumulative
-            // today total is never converted into a fake current-hour remainder.
-            if (persistToDb && statsAvail) {
-                if (forceNetworkRead || (now - lastNetworkSyncMs) >= 30_000L) {
-                    val todayStr = TimeAndFormatUtils.todayLocalDate(now)
-                    val includeYesterday = lastNetworkSyncedDate.isEmpty() || lastNetworkSyncedDate != todayStr
-                    val includePriorWeek = lastNetworkHourlyBackfillAtMs == 0L ||
-                        now - lastNetworkHourlyBackfillAtMs >= 6L * 60L * 60L * 1000L
-                    syncRecentHourlyNetworkBuckets(
-                        now = now,
-                        installMs = installMs,
-                        includeYesterday = includeYesterday,
-                        includePriorWeek = includePriorWeek
-                    )
-                    if (includePriorWeek) lastNetworkHourlyBackfillAtMs = now
-                    lastNetworkSyncedDate = todayStr
-                    lastNetworkSyncMs = now
+            // Sync true per-hour OS network buckets (including midnight rollover for yesterday)
+            // instead of dumping cumulative deltas into the current wake-up hour.
+            if (persistToDb && statsAvail && (forceNetworkRead || (now - lastNetworkSyncMs) >= 30_000L)) {
+                val todayStr = TimeAndFormatUtils.todayLocalDate(now)
+                val includeYesterday = lastNetworkSyncedDate.isEmpty() || lastNetworkSyncedDate != todayStr
+                val syncedHourly = syncRecentHourlyNetworkBuckets(
+                    now = now,
+                    installMs = installMs,
+                    includeYesterday = includeYesterday
+                )
+                if (!syncedHourly) {
+                    persistNetworkToTodayAggregates(now, netTotals)
                 }
-
-                // Persist the independent whole-device day window as the daily authority. This is
-                // intentionally separate from per-hour/per-UID distribution and includes screen-off traffic.
-                persistAuthoritativeDailyNetworkTotals(TimeAndFormatUtils.todayLocalDate(now), now, netTotals)
-                // One bounded legacy reconciliation per service start (and retry every six hours).
-                // Old daily values were produced by the cumulative-remainder/hourly-rollup path;
-                // re-query recent days directly from Android where history is still available.
-                if (lastNetworkDailyBackfillAtMs == 0L || now - lastNetworkDailyBackfillAtMs >= 6L * 60L * 60L * 1000L) {
-                    lastNetworkDailyBackfillAtMs = now
-                    reconcileRecentDailyNetworkSnapshots(now, installMs)
-                }
+                lastNetworkSyncedDate = todayStr
+                lastNetworkSyncMs = now
             }
         }
 
@@ -3175,9 +3207,7 @@ class SupremeMonitoringService : Service() {
                 todayTetheringWifiRxBytes = tetherWifiRx,
                 todayTetheringWifiTxBytes = tetherWifiTx,
                 todayTetheringMobileRxBytes = tetherMobRx,
-                todayTetheringMobileTxBytes = tetherMobTx,
-                wifiDeviceSummaryAvailable = wifiDeviceSummaryAvailable,
-                mobileDeviceSummaryAvailable = mobileDeviceSummaryAvailable
+                todayTetheringMobileTxBytes = tetherMobTx
             )
         )
 
@@ -3240,157 +3270,173 @@ class SupremeMonitoringService : Service() {
         }
     }
 
-    private suspend fun persistAuthoritativeDailyNetworkTotals(
-        localDate: String,
-        updatedAtMs: Long,
+    private suspend fun persistNetworkToTodayAggregates(
+        now: Long,
         netTotals: DeviceNetworkWindowTotals
     ) = appContainer.aggregationEngine.withAggregationLock {
         val usageDao = appContainer.database.usageDao()
-        val parts = localDate.split("-")
+        val todayStr = TimeAndFormatUtils.todayLocalDate(now)
+        val hourStart = TimeAndFormatUtils.startOfLocalHour(now)
+        val parts = todayStr.split("-")
         if (parts.size != 3) return@withAggregationLock
-        val year = parts[0].toIntOrNull() ?: return@withAggregationLock
-        val month = parts[1].toIntOrNull() ?: return@withAggregationLock
-        val day = parts[2].toIntOrNull() ?: return@withAggregationLock
-        val existing = usageDao.getDailyAggregateForDateSync(localDate)
+        val year = parts[0].toInt()
+        val month = parts[1].toInt()
+        val day = parts[2].toInt()
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = now }
+        val hourOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY)
 
-        val previousWifiSource = existing?.wifiNetworkTotalsSource ?: existing?.networkTotalsSource
-        val previousMobileSource = existing?.mobileNetworkTotalsSource ?: existing?.networkTotalsSource
-        val (nextWifiRx, nextWifiRxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
-            netTotals.wifiRxBytes, netTotals.wifiDeviceSummaryAvailable, existing?.wifiRxBytes, previousWifiSource
-        )
-        val (nextWifiTx, nextWifiTxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
-            netTotals.wifiTxBytes, netTotals.wifiDeviceSummaryAvailable, existing?.wifiTxBytes, previousWifiSource
-        )
-        val nextWifiSource = NetworkTotalsSource.combineDirectionSources(nextWifiRxSource, nextWifiTxSource)
-        val (nextMobileRx, nextMobileRxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
-            netTotals.mobileRxBytes, netTotals.mobileDeviceSummaryAvailable, existing?.mobileRxBytes, previousMobileSource
-        )
-        val (nextMobileTx, nextMobileTxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
-            netTotals.mobileTxBytes, netTotals.mobileDeviceSummaryAvailable, existing?.mobileTxBytes, previousMobileSource
-        )
-        val nextMobileSource = NetworkTotalsSource.combineDirectionSources(nextMobileRxSource, nextMobileTxSource)
-        val nextSource = when {
-            nextWifiSource == NetworkTotalsSource.OS_DEVICE_SUMMARY && nextMobileSource == NetworkTotalsSource.OS_DEVICE_SUMMARY -> NetworkTotalsSource.OS_DEVICE_SUMMARY
-            nextWifiSource == NetworkTotalsSource.OS_UID_FALLBACK && nextMobileSource == NetworkTotalsSource.OS_UID_FALLBACK -> NetworkTotalsSource.OS_UID_FALLBACK
-            NetworkTotalsSource.isOsAuthoritative(nextWifiSource) || NetworkTotalsSource.isOsAuthoritative(nextMobileSource) -> NetworkTotalsSource.OS_MIXED_SUMMARY
-            else -> NetworkTotalsSource.HOURLY_ROLLUP
-        }
-        val changed = existing == null ||
-            existing.wifiRxBytes != nextWifiRx || existing.wifiTxBytes != nextWifiTx ||
-            existing.mobileRxBytes != nextMobileRx || existing.mobileTxBytes != nextMobileTx ||
-            existing.networkTotalsSource != nextSource ||
-            existing.wifiNetworkTotalsSource != nextWifiSource ||
-            existing.mobileNetworkTotalsSource != nextMobileSource
-        if (!changed) return@withAggregationLock
+        // Store cumulative today network snapshot in current daily aggregate cleanly without double-counting
+        val existingDev = usageDao.getHourlyDeviceAggregate(hourStart)
+        val otherHours = usageDao.getHourlyDeviceAggregatesForDateSync(todayStr)
+            .filter { it.hourStartEpoch != hourStart }
+        val priorWifiRx = otherHours.mapNotNull { it.wifiRxBytes }.sum()
+        val priorWifiTx = otherHours.mapNotNull { it.wifiTxBytes }.sum()
+        val priorMobRx = otherHours.mapNotNull { it.mobileRxBytes }.sum()
+        val priorMobTx = otherHours.mapNotNull { it.mobileTxBytes }.sum()
 
-        val base = existing ?: com.example.data.db.DailyAggregateEntity(
-            localDate = localDate,
+        val deltaWifiRx = netTotals.wifiRxBytes?.let { (it - priorWifiRx).coerceAtLeast(0L) }
+        val deltaWifiTx = netTotals.wifiTxBytes?.let { (it - priorWifiTx).coerceAtLeast(0L) }
+        val deltaMobRx = netTotals.mobileRxBytes?.let { (it - priorMobRx).coerceAtLeast(0L) }
+        val deltaMobTx = netTotals.mobileTxBytes?.let { (it - priorMobTx).coerceAtLeast(0L) }
+
+        val updatedDev = (existingDev ?: HourlyDeviceAggregateEntity(
+            hourStartEpoch = hourStart,
+            localDate = todayStr,
             year = year,
             month = month,
             dayOfMonth = day,
+            hourOfDay = hourOfDay,
             screenOnMs = 0L,
             screenOffMs = 0L,
-            combinedAppForegroundMs = 0L,
-            appsUsedCount = 0,
-            totalSessions = 0,
             wholeDeviceDischargeMah = null,
-            appAttributedMah = null,
+            screenOnDischargeMah = null,
             screenOffDischargeMah = null,
+            appAttributedMah = null,
             unallocatedMah = null,
+            reconciliationAdjustmentMah = null,
             totalEnergyJ = null,
-            chargingSessionsCount = 0,
+            screenOffEnergyJ = null,
             wifiRxBytes = null,
             wifiTxBytes = null,
             mobileRxBytes = null,
             mobileTxBytes = null,
-            usbConnectionsCount = 0
+            quality = MeasurementQuality.MEASURED
+        )).copy(
+            wifiRxBytes = deltaWifiRx,
+            wifiTxBytes = deltaWifiTx,
+            mobileRxBytes = deltaMobRx,
+            mobileTxBytes = deltaMobTx
         )
-        usageDao.upsertDailyAggregate(
-            base.copy(
-                wifiRxBytes = nextWifiRx,
-                wifiTxBytes = nextWifiTx,
-                mobileRxBytes = nextMobileRx,
-                mobileTxBytes = nextMobileTx,
-                networkTotalsSource = nextSource,
-                networkTotalsUpdatedAtMs = updatedAtMs,
-                wifiNetworkTotalsSource = nextWifiSource,
-                mobileNetworkTotalsSource = nextMobileSource
-            )
-        )
-    }
+        val devChanged = existingDev == null ||
+            existingDev.wifiRxBytes != deltaWifiRx ||
+            existingDev.wifiTxBytes != deltaWifiTx ||
+            existingDev.mobileRxBytes != deltaMobRx ||
+            existingDev.mobileTxBytes != deltaMobTx
 
-    /**
-     * Reconcile the last seven pre-today daily rows that still carry legacy HOURLY_ROLLUP provenance.
-     * This repairs persisted totals that may have included cumulative remainders in a current-hour row.
-     * It never alters hourly screen/battery rows and only replaces a daily network total when Android
-     * returns a usable whole-window/UID snapshot for that exact local calendar day.
-     */
-    private suspend fun reconcileRecentDailyNetworkSnapshots(now: Long, installMs: Long) {
-        val usageDao = appContainer.database.usageDao()
-        val calendar = java.util.Calendar.getInstance().apply {
-            timeInMillis = TimeAndFormatUtils.startOfLocalDay(now)
+        if (devChanged) {
+            usageDao.upsertHourlyDeviceAggregate(updatedDev)
         }
-        repeat(7) {
-            calendar.add(java.util.Calendar.DAY_OF_MONTH, -1)
-            val dayStart = calendar.timeInMillis
-            val localDate = TimeAndFormatUtils.formatLocalDate(dayStart)
-            val existing = usageDao.getDailyAggregateForDateSync(localDate) ?: return@repeat
-            val wifiNeedsOsReconciliation = existing.wifiNetworkTotalsSource == NetworkTotalsSource.HOURLY_ROLLUP
-            val mobileNeedsOsReconciliation = existing.mobileNetworkTotalsSource == NetworkTotalsSource.HOURLY_ROLLUP
-            if (!wifiNeedsOsReconciliation && !mobileNeedsOsReconciliation) return@repeat
 
-            val dayEnd = java.util.Calendar.getInstance().apply {
-                timeInMillis = dayStart
-                add(java.util.Calendar.DAY_OF_MONTH, 1)
-            }.timeInMillis
-            val effectiveStart = maxOf(dayStart, installMs)
-            if (dayEnd <= effectiveStart) return@repeat
+        // Load all today's hourly app rows ONCE (avoids O(N^2) DB reads per UID)
+        val todayAppRowsByPkg = usageDao.getHourlyAppAggregatesForDate(todayStr)
+            .groupBy { it.packageName }
+        var anyAppChanged = false
 
-            val totals = appContainer.networkAndUsageReader.readNetworkTotalsInWindow(
-                startMs = effectiveStart,
-                endMs = dayEnd,
-                installEpochMs = installMs
-            )
-            if (totals.statsAvailable) {
-                persistAuthoritativeDailyNetworkTotals(localDate, now, totals)
+        // Attribute per-UID network totals (including virtual UIDs such as UID_TETHERING / UID_REMOVED)
+        for ((uid, totals) in netTotals.perUid) {
+            if (totals.totalBytes <= 0L) continue
+            val pkgs = appContainer.networkAndUsageReader.getPackageNamesForUid(uid)
+            val primaryPkg = NetworkAndUsageStatsReader.resolveUidPackageKey(uid, pkgs) ?: continue
+
+            val pkgTodayRows = todayAppRowsByPkg[primaryPkg].orEmpty()
+            val curAppHour = pkgTodayRows.firstOrNull { it.hourStartEpoch == hourStart }
+
+            var pWrx = 0L
+            var pWtx = 0L
+            var pMrx = 0L
+            var pMtx = 0L
+            for (r in pkgTodayRows) {
+                if (r.hourStartEpoch == hourStart) continue
+                pWrx += r.wifiRxBytes ?: 0L
+                pWtx += r.wifiTxBytes ?: 0L
+                pMrx += r.mobileRxBytes ?: 0L
+                pMtx += r.mobileTxBytes ?: 0L
             }
+
+            val nextWrx = (totals.wifiRxBytes - pWrx).coerceAtLeast(0L)
+            val nextWtx = (totals.wifiTxBytes - pWtx).coerceAtLeast(0L)
+            val nextMrx = (totals.mobileRxBytes - pMrx).coerceAtLeast(0L)
+            val nextMtx = (totals.mobileTxBytes - pMtx).coerceAtLeast(0L)
+
+            val rowChanged = curAppHour == null ||
+                curAppHour.wifiRxBytes != nextWrx ||
+                curAppHour.wifiTxBytes != nextWtx ||
+                curAppHour.mobileRxBytes != nextMrx ||
+                curAppHour.mobileTxBytes != nextMtx
+
+            if (!rowChanged) continue
+
+            if (pkgTodayRows.isEmpty()) {
+                val identity = appContainer.networkAndUsageReader.resolveAppIdentity(primaryPkg, now)
+                usageDao.upsertAppIdentity(identity)
+            }
+
+            val updatedApp = (curAppHour ?: HourlyAppAggregateEntity(
+                packageName = primaryPkg,
+                hourStartEpoch = hourStart,
+                localDate = todayStr,
+                year = year,
+                month = month,
+                dayOfMonth = day,
+                hourOfDay = hourOfDay,
+                totalForegroundMs = 0L,
+                onBatteryForegroundMs = 0L,
+                chargingForegroundMs = 0L,
+                sessionCount = 0,
+                launchCount = 0,
+                attributedMah = null,
+                attributedEnergyJ = null,
+                wifiRxBytes = null,
+                wifiTxBytes = null,
+                mobileRxBytes = null,
+                mobileTxBytes = null,
+                measurementQuality = MeasurementQuality.MEASURED
+            )).copy(
+                wifiRxBytes = nextWrx,
+                wifiTxBytes = nextWtx,
+                mobileRxBytes = nextMrx,
+                mobileTxBytes = nextMtx
+            )
+            usageDao.upsertHourlyAppAggregate(updatedApp)
+            anyAppChanged = true
+        }
+
+        if (devChanged || anyAppChanged) {
+            appContainer.aggregationEngine.rebuildDailyAggregateForDate(todayStr)
+            appContainer.aggregationEngine.onMeasuredDataChanged?.invoke("network_sync")
         }
     }
 
     /**
-     * Syncs genuine OS per-hour Wi-Fi & Mobile buckets into hourly_device_aggregates and
-     * hourly_app_aggregates. Normal polls cover today; startup/date rollover covers yesterday;
-     * a bounded seven-day unsealed backfill runs on startup and at most every six hours to catch
-     * periods when screen-off paused the foreground maintenance loop.
-     * Network byte snapshots span the requested wall-clock interval regardless of display state.
-     * They update only network columns; screen-on/off durations and battery boundary attribution remain untouched.
-     * Returns true if the reader returned candidate hourly snapshots. Missing transport/hour
-     * values remain null and do not erase existing data unless the corresponding coverage flag is true.
+     * Syncs genuine OS per-hour Wi-Fi & Mobile buckets for today (and yesterday on first sync
+     * or midnight rollover) directly into permanent hourly_device_aggregates and hourly_app_aggregates.
+     * Returns true if OS hourly snapshots were returned and processed, false to trigger cumulative fallback.
      */
     private suspend fun syncRecentHourlyNetworkBuckets(
         now: Long,
         installMs: Long,
-        includeYesterday: Boolean,
-        includePriorWeek: Boolean = false
+        includeYesterday: Boolean
     ): Boolean {
         val todayStartMs = maxOf(TimeAndFormatUtils.startOfLocalDay(now), installMs)
-        val syncStartMs = when {
-            includePriorWeek -> {
-                val weekCalendar = java.util.Calendar.getInstance().apply {
-                    timeInMillis = TimeAndFormatUtils.startOfLocalDay(now)
-                    add(java.util.Calendar.DAY_OF_MONTH, -7)
-                }
-                maxOf(weekCalendar.timeInMillis, installMs)
-            }
-            includeYesterday -> maxOf(TimeAndFormatUtils.startOfLocalDay(todayStartMs - 1_000L), installMs)
-            else -> todayStartMs
+        val syncStartMs = if (includeYesterday) {
+            maxOf(TimeAndFormatUtils.startOfLocalDay(todayStartMs - 1_000L), installMs)
+        } else {
+            todayStartMs
         }
         if (now <= syncStartMs) return false
 
-        val sealedUntil = currentSettings.sealedUntilEpochMs
         val targetHours = TimeAndFormatUtils.splitAcrossLocalHours(syncStartMs, now)
             .map { it.hourStartEpoch }
-            .filter { sealedUntil <= 0L || it >= sealedUntil }
             .toSet()
         if (targetHours.isEmpty()) return false
 
@@ -3399,7 +3445,11 @@ class SupremeMonitoringService : Service() {
             endMs = now,
             targetHours = targetHours
         )
-        if (snapshots.isEmpty()) return false
+        if (!NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(targetHours, snapshots)) {
+            // A partial hourly read must not be committed as a complete daily history. Let the
+            // cumulative device-total path handle this refresh instead.
+            return false
+        }
 
         val affectedDates = mutableSetOf<String>()
         var anyChanged = false
@@ -3427,33 +3477,28 @@ class SupremeMonitoringService : Service() {
                 val hourOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY)
                 val isSealed = currentSettings.sealedUntilEpochMs > 0L &&
                     hourStart < currentSettings.sealedUntilEpochMs
-                // Measured hourly records are immutable after sealing. Do not even create a row
-                // for a previously empty sealed hour.
-                if (isSealed) continue
 
-                // Every non-null incoming value comes from an OS hourly snapshot. Explicit zeroes
-                // are meaningful and replace legacy cumulative-remainder contamination.
-                fun mergeByte(existing: Long?, incoming: Long?): Long? =
-                    if (incoming == null) existing else incoming
+                // Unsealed hours accept authoritative clipped OS readings so previously inflated
+                // multi-hour buckets self-heal down to true OS totals. Sealed hours only fill NULLs.
+                fun mergeByte(existing: Long?, incoming: Long?): Long? = when {
+                    incoming == null -> existing
+                    existing == null -> incoming
+                    isSealed -> existing
+                    else -> incoming
+                }
 
                 val existingDev = existingDevs[hourStart]
                 val nextDevWRx = mergeByte(existingDev?.wifiRxBytes, snap.deviceWifiRxBytes)
                 val nextDevWTx = mergeByte(existingDev?.wifiTxBytes, snap.deviceWifiTxBytes)
                 val nextDevMRx = mergeByte(existingDev?.mobileRxBytes, snap.deviceMobileRxBytes)
                 val nextDevMTx = mergeByte(existingDev?.mobileTxBytes, snap.deviceMobileTxBytes)
-                val hasDeviceNetworkValue = nextDevWRx != null || nextDevWTx != null ||
-                    nextDevMRx != null || nextDevMTx != null
-                val hasPositiveDeviceNetworkBytes = (nextDevWRx ?: 0L) > 0L ||
-                    (nextDevWTx ?: 0L) > 0L || (nextDevMRx ?: 0L) > 0L || (nextDevMTx ?: 0L) > 0L
-                val devChanged = hasDeviceNetworkValue && (
-                    existingDev == null ||
-                        existingDev.wifiRxBytes != nextDevWRx ||
-                        existingDev.wifiTxBytes != nextDevWTx ||
-                        existingDev.mobileRxBytes != nextDevMRx ||
-                        existingDev.mobileTxBytes != nextDevMTx
-                    )
+                val devChanged = existingDev == null ||
+                    existingDev.wifiRxBytes != nextDevWRx ||
+                    existingDev.wifiTxBytes != nextDevWTx ||
+                    existingDev.mobileRxBytes != nextDevMRx ||
+                    existingDev.mobileTxBytes != nextDevMTx
 
-                if (devChanged && (existingDev != null || hasPositiveDeviceNetworkBytes)) {
+                if (devChanged) {
                     usageDao.upsertHourlyDeviceAggregate(
                         (existingDev ?: HourlyDeviceAggregateEntity(
                             hourStartEpoch = hourStart,
@@ -3488,72 +3533,75 @@ class SupremeMonitoringService : Service() {
                     anyChanged = true
                 }
 
-                val existingPackagesInHour = existingAppsByHourPkg.keys
-                    .asSequence()
-                    .filter { it.first == hourStart }
-                    .map { it.second }
-                    .toSet()
-                val packagesToReconcile = snap.byPackage.keys + buildSet {
-                    if (snap.wifiUidStatsAvailable || snap.mobileUidStatsAvailable) addAll(existingPackagesInHour)
-                }
+                // Write only transports whose UID queries completed. If one transport is
+                // incomplete, preserve its existing app fields instead of overwriting them.
+                val wifiUidComplete = snap.hasCompleteWifiUidAttribution
+                val mobileUidComplete = snap.hasCompleteMobileUidAttribution
+                if (wifiUidComplete || mobileUidComplete) {
+                    for ((primaryPkg, bytes) in snap.byPackage) {
+                        val hasCompleteIncomingBytes =
+                            (wifiUidComplete && (bytes.wifiRxBytes != null || bytes.wifiTxBytes != null)) ||
+                                (mobileUidComplete && (bytes.mobileRxBytes != null || bytes.mobileTxBytes != null))
+                        if (!hasCompleteIncomingBytes) continue
 
-                for (primaryPkg in packagesToReconcile) {
-                    val bytes = snap.byPackage[primaryPkg]
-                    val curApp = existingAppsByHourPkg[hourStart to primaryPkg]
-                    val nextWRx = if (snap.wifiUidStatsAvailable) (bytes?.wifiRxBytes ?: 0L)
-                        else mergeByte(curApp?.wifiRxBytes, bytes?.wifiRxBytes)
-                    val nextWTx = if (snap.wifiUidStatsAvailable) (bytes?.wifiTxBytes ?: 0L)
-                        else mergeByte(curApp?.wifiTxBytes, bytes?.wifiTxBytes)
-                    val nextMRx = if (snap.mobileUidStatsAvailable) (bytes?.mobileRxBytes ?: 0L)
-                        else mergeByte(curApp?.mobileRxBytes, bytes?.mobileRxBytes)
-                    val nextMTx = if (snap.mobileUidStatsAvailable) (bytes?.mobileTxBytes ?: 0L)
-                        else mergeByte(curApp?.mobileTxBytes, bytes?.mobileTxBytes)
+                        val curApp = existingAppsByHourPkg[hourStart to primaryPkg]
+                        val nextWRx = if (wifiUidComplete) {
+                            mergeByte(curApp?.wifiRxBytes, bytes.wifiRxBytes)
+                        } else curApp?.wifiRxBytes
+                        val nextWTx = if (wifiUidComplete) {
+                            mergeByte(curApp?.wifiTxBytes, bytes.wifiTxBytes)
+                        } else curApp?.wifiTxBytes
+                        val nextMRx = if (mobileUidComplete) {
+                            mergeByte(curApp?.mobileRxBytes, bytes.mobileRxBytes)
+                        } else curApp?.mobileRxBytes
+                        val nextMTx = if (mobileUidComplete) {
+                            mergeByte(curApp?.mobileTxBytes, bytes.mobileTxBytes)
+                        } else curApp?.mobileTxBytes
+                        val appChanged = curApp == null ||
+                            curApp.wifiRxBytes != nextWRx ||
+                            curApp.wifiTxBytes != nextWTx ||
+                            curApp.mobileRxBytes != nextMRx ||
+                            curApp.mobileTxBytes != nextMTx
 
-                    val appChanged = curApp == null ||
-                        curApp.wifiRxBytes != nextWRx || curApp.wifiTxBytes != nextWTx ||
-                        curApp.mobileRxBytes != nextMRx || curApp.mobileTxBytes != nextMTx
-                    if (!appChanged) continue
+                        if (!appChanged) continue
 
-                    // Do not create empty app rows solely to represent zero traffic.
-                    val hasIncomingBytes = (nextWRx ?: 0L) + (nextWTx ?: 0L) +
-                        (nextMRx ?: 0L) + (nextMTx ?: 0L) > 0L
-                    if (curApp == null && !hasIncomingBytes) continue
-
-                    if (curApp == null) {
-                        val identity = appContainer.networkAndUsageReader.resolveAppIdentity(primaryPkg, now)
-                        usageDao.upsertAppIdentity(identity)
-                    }
-                    usageDao.upsertHourlyAppAggregate(
-                        (curApp ?: HourlyAppAggregateEntity(
-                            packageName = primaryPkg,
-                            hourStartEpoch = hourStart,
-                            localDate = dateStr,
-                            year = year,
-                            month = month,
-                            dayOfMonth = day,
-                            hourOfDay = hourOfDay,
-                            totalForegroundMs = 0L,
-                            onBatteryForegroundMs = 0L,
-                            chargingForegroundMs = 0L,
-                            sessionCount = 0,
-                            launchCount = 0,
-                            attributedMah = null,
-                            attributedEnergyJ = null,
-                            wifiRxBytes = null,
-                            wifiTxBytes = null,
-                            mobileRxBytes = null,
-                            mobileTxBytes = null,
-                            measurementQuality = MeasurementQuality.MEASURED
-                        )).copy(
-                            wifiRxBytes = nextWRx,
-                            wifiTxBytes = nextWTx,
-                            mobileRxBytes = nextMRx,
-                            mobileTxBytes = nextMTx
+                        if (curApp == null) {
+                            val identity = appContainer.networkAndUsageReader.resolveAppIdentity(primaryPkg, now)
+                            usageDao.upsertAppIdentity(identity)
+                        }
+                        usageDao.upsertHourlyAppAggregate(
+                            (curApp ?: HourlyAppAggregateEntity(
+                                packageName = primaryPkg,
+                                hourStartEpoch = hourStart,
+                                localDate = dateStr,
+                                year = year,
+                                month = month,
+                                dayOfMonth = day,
+                                hourOfDay = hourOfDay,
+                                totalForegroundMs = 0L,
+                                onBatteryForegroundMs = 0L,
+                                chargingForegroundMs = 0L,
+                                sessionCount = 0,
+                                launchCount = 0,
+                                attributedMah = null,
+                                attributedEnergyJ = null,
+                                wifiRxBytes = null,
+                                wifiTxBytes = null,
+                                mobileRxBytes = null,
+                                mobileTxBytes = null,
+                                measurementQuality = MeasurementQuality.MEASURED
+                            )).copy(
+                                wifiRxBytes = nextWRx,
+                                wifiTxBytes = nextWTx,
+                                mobileRxBytes = nextMRx,
+                                mobileTxBytes = nextMTx
+                            )
                         )
-                    )
-                    affectedDates.add(dateStr)
-                    anyChanged = true
+                        affectedDates.add(dateStr)
+                        anyChanged = true
+                    }
                 }
+
             }
 
             for (date in affectedDates) {
@@ -3651,18 +3699,81 @@ class SupremeMonitoringService : Service() {
             return existing!!
         }
         val rebuilt = if (watermark.sampleCount == 0) {
-            IncrementalBatteryReducer.emptyCheckpoint(session.id, isCharging, nowMs)
+            IncrementalBatteryReducer.emptyCheckpoint(session.id, isCharging, nowMs).copy(
+                boundaryScreenOffMah = session.boundaryScreenOffMah,
+                boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
+                screenOffMahUnavailable = session.screenOffMahUnavailable,
+                screenOffIntervalCount = session.screenOffIntervalCount
+            )
         } else {
             val allSamples = batteryDao.getSamplesForSession(session.id)
             IncrementalBatteryReducer.rebuildFromSamples(
                 sessionId = session.id,
                 samples = allSamples,
                 isCharging = isCharging,
-                nowMs = nowMs
+                nowMs = nowMs,
+                boundaryScreenOffMah = session.boundaryScreenOffMah,
+                boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
+                screenOffMahUnavailable = session.screenOffMahUnavailable,
+                screenOffIntervalCount = session.screenOffIntervalCount
             )
         }
         batteryDao.upsertCheckpoint(rebuilt)
         return rebuilt
+    }
+
+    private suspend fun persistBoundaryAnchorSampleLocked(
+        session: BatterySessionEntity,
+        reading: HardwareBatteryReading,
+        timestampMs: Long,
+        sampleIsScreenOn: Boolean
+    ) {
+        val batteryDao = appContainer.database.batteryDao()
+        val isChargingDir = session.sessionType == SessionTypes.CHARGING
+        val sample = RawBatterySampleEntity(
+            sessionId = session.id,
+            timestamp = timestampMs,
+            levelPct = reading.levelPct.coerceAtLeast(0),
+            chargeCounterUah = reading.chargeCounterUah,
+            currentMicroAmps = reading.currentMicroAmps,
+            voltageMv = reading.voltageMv,
+            powerWatts = reading.powerWatts,
+            tempTenthsC = reading.tempTenthsC,
+            isCharging = isChargingDir,
+            powerSource = reading.powerSource,
+            isScreenOn = sampleIsScreenOn,
+            foregroundPackage = null,
+            gapBeforeMs = 0L
+        )
+        runCatching {
+            appContainer.database.withTransaction {
+                val insertedId = batteryDao.insertSample(sample)
+                val persisted = sample.copy(id = insertedId)
+                recordTailSample(persisted)
+                val baseCkpt = activeSessionCheckpoint?.takeIf {
+                    it.sessionId == session.id && it.isCharging == isChargingDir
+                } ?: loadOrRebuildCheckpointLocked(session, batteryDao, timestampMs)
+                val nextCkpt = when (val step = IncrementalBatteryReducer.advance(baseCkpt, persisted, nowMs = timestampMs)) {
+                    is IncrementalBatteryReducer.StepResult.Updated -> step.checkpoint
+                    is IncrementalBatteryReducer.StepResult.IgnoredDuplicate -> step.checkpoint
+                    is IncrementalBatteryReducer.StepResult.NeedsRebuild -> {
+                        val allSamples = batteryDao.getSamplesForSession(session.id)
+                        IncrementalBatteryReducer.rebuildFromSamples(
+                            sessionId = session.id,
+                            samples = allSamples,
+                            isCharging = isChargingDir,
+                            nowMs = timestampMs,
+                            boundaryScreenOffMah = session.boundaryScreenOffMah,
+                            boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
+                            screenOffMahUnavailable = session.screenOffMahUnavailable,
+                            screenOffIntervalCount = session.screenOffIntervalCount
+                        )
+                    }
+                }
+                batteryDao.upsertCheckpoint(nextCkpt)
+                activeSessionCheckpoint = nextCkpt
+            }
+        }
     }
 
     private fun buildRunningSessionUpdate(
@@ -3708,23 +3819,19 @@ class SupremeMonitoringService : Service() {
         val newScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ
             ?: if (isScreenOn) addNullable(session.screenOnEnergyJ, stepEnergyJ) else session.screenOnEnergyJ
         val newScreenOffEnergyJ = when {
-            powerBreakdown.screenOffEnergyJ != null && session.screenOffEnergyJ != null ->
-                maxOf(powerBreakdown.screenOffEnergyJ, session.screenOffEnergyJ!!)
-            powerBreakdown.screenOffEnergyJ != null -> powerBreakdown.screenOffEnergyJ
-            !isScreenOn -> addNullable(session.screenOffEnergyJ, stepEnergyJ)
-            else -> session.screenOffEnergyJ
+            session.screenOffMahUnavailable -> null
+            session.boundaryScreenOffEnergyJ != null -> session.boundaryScreenOffEnergyJ
+            else -> powerBreakdown.screenOffEnergyJ
+                ?: if (!isScreenOn) addNullable(session.screenOffEnergyJ, stepEnergyJ) else session.screenOffEnergyJ
         }
-        val (newScreenOnMah, newScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
-            totalMah = deltaMahIsolated,
-            sampleScreenOnMah = powerBreakdown.screenOnMah,
-            sampleScreenOffMah = powerBreakdown.screenOffMah,
-            storedScreenOnMah = session.screenOnMah,
-            storedScreenOffMah = session.screenOffMah,
-            screenOnMs = newScreenOnMs,
-            screenOffMs = newScreenOffMs,
-            screenOffBoundaryMah = session.screenOffBoundaryMah,
-            screenOffBoundaryCaptured = session.screenOffBoundaryCaptured,
-            screenOffBoundaryDurationMs = session.screenOffBoundaryDurationMs
+        val rawStepOnMah = if (isScreenOn) addNullable(session.screenOnMah, stepMah) else session.screenOnMah
+        val rawStepOffMah = if (!isScreenOn) addNullable(session.screenOffMah, stepMah) else session.screenOffMah
+        val (newScreenOnMah, newScreenOffMah) = BatteryMathEngine.resolveSessionBoundaryMahSplit(
+            totalSessionMah = deltaMahIsolated,
+            sampleScreenOnMah = powerBreakdown.screenOnMah ?: rawStepOnMah,
+            sampleScreenOffMah = powerBreakdown.screenOffMah ?: rawStepOffMah,
+            boundaryScreenOffMah = session.boundaryScreenOffMah,
+            screenOffMahUnavailable = session.screenOffMahUnavailable
         )
 
         val newSampleCount = if (incrementSampleCount) session.sampleCount + 1 else session.sampleCount

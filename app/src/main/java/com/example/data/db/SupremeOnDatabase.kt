@@ -42,9 +42,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DeviceEstimationProfileEntity::class,
         EstimationStateEntity::class,
         OperationReportEntity::class,
-        BatterySessionCheckpointEntity::class
+        BatterySessionCheckpointEntity::class,
+        RecoveredCoverageHourEntity::class,
+        RecoveredAppCoverageHourEntity::class
     ],
-    version = 16,
+    version = 10,
     exportSchema = false
 )
 abstract class SupremeOnDatabase : RoomDatabase() {
@@ -59,7 +61,7 @@ abstract class SupremeOnDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "supreme_on.db"
-        const val SCHEMA_VERSION = 16
+        const val SCHEMA_VERSION = 10
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -827,122 +829,174 @@ abstract class SupremeOnDatabase : RoomDatabase() {
             }
         }
 
-        /** Adds measured-schema-equivalent metric columns to the permanent recovered H tables. */
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                val appColumns = listOf(
-                    "`onBatteryForegroundMs` INTEGER",
-                    "`chargingForegroundMs` INTEGER",
-                    "`launchCount` INTEGER",
-                    "`attributedMah` REAL",
-                    "`attributedEnergyJ` REAL",
-                    "`wifiRxBytes` INTEGER",
-                    "`wifiTxBytes` INTEGER",
-                    "`mobileRxBytes` INTEGER",
-                    "`mobileTxBytes` INTEGER",
-                    "`estimateConfidence` REAL",
-                    "`estimateSourceTier` TEXT",
-                    "`estimateModelVersion` INTEGER",
-                    "`estimatedAtMs` INTEGER"
-                )
-                appColumns.forEach { db.execSQL("ALTER TABLE `recovered_hourly_app_screen` ADD COLUMN $it") }
+                // 1. Align measured hourly_app_aggregates (24 columns)
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `isSealed` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `confidence` REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `sourceTier` TEXT NOT NULL DEFAULT 'MEASURED'")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `updatedAtMs` INTEGER NOT NULL DEFAULT 0")
 
-                val deviceColumns = listOf(
-                    "`wholeDeviceDischargeMah` REAL",
-                    "`screenOnDischargeMah` REAL",
-                    "`screenOffDischargeMah` REAL",
-                    "`appAttributedMah` REAL",
-                    "`unallocatedMah` REAL",
-                    "`reconciliationAdjustmentMah` REAL",
-                    "`totalEnergyJ` REAL",
-                    "`screenOffEnergyJ` REAL",
-                    "`wifiRxBytes` INTEGER",
-                    "`wifiTxBytes` INTEGER",
-                    "`mobileRxBytes` INTEGER",
-                    "`mobileTxBytes` INTEGER",
-                    "`estimateConfidence` REAL",
-                    "`estimateModelVersion` INTEGER",
-                    "`estimatedAtMs` INTEGER"
+                // 2. Align measured hourly_device_aggregates (25 columns)
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `isSealed` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `osScreenOnMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `confidence` REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `updatedAtMs` INTEGER NOT NULL DEFAULT 0")
+
+                // 3. Rebuild recovered_hourly_app_screen with exact 24-column parity preserving all rows
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `recovered_hourly_app_screen_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `packageName` TEXT NOT NULL,
+                        `hourStartEpoch` INTEGER NOT NULL,
+                        `localDate` TEXT NOT NULL,
+                        `year` INTEGER NOT NULL,
+                        `month` INTEGER NOT NULL,
+                        `dayOfMonth` INTEGER NOT NULL,
+                        `hourOfDay` INTEGER NOT NULL,
+                        `totalForegroundMs` INTEGER NOT NULL,
+                        `onBatteryForegroundMs` INTEGER NOT NULL,
+                        `chargingForegroundMs` INTEGER NOT NULL,
+                        `sessionCount` INTEGER NOT NULL,
+                        `launchCount` INTEGER NOT NULL,
+                        `attributedMah` REAL,
+                        `attributedEnergyJ` REAL,
+                        `wifiRxBytes` INTEGER,
+                        `wifiTxBytes` INTEGER,
+                        `mobileRxBytes` INTEGER,
+                        `mobileTxBytes` INTEGER,
+                        `measurementQuality` TEXT NOT NULL,
+                        `isSealed` INTEGER NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `sourceTier` TEXT NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
                 )
-                deviceColumns.forEach { db.execSQL("ALTER TABLE `recovered_hourly_device_screen` ADD COLUMN $it") }
+                db.execSQL(
+                    """
+                    INSERT INTO `recovered_hourly_app_screen_new` (
+                        `id`, `packageName`, `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                        `totalForegroundMs`, `onBatteryForegroundMs`, `chargingForegroundMs`, `sessionCount`, `launchCount`,
+                        `attributedMah`, `attributedEnergyJ`, `wifiRxBytes`, `wifiTxBytes`, `mobileRxBytes`, `mobileTxBytes`,
+                        `measurementQuality`, `isSealed`, `confidence`, `sourceTier`, `updatedAtMs`
+                    )
+                    SELECT
+                        `id`, `packageName`, `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                        `totalForegroundMs`, 0, 0, `sessionCount`, 0,
+                        NULL, NULL, NULL, NULL, NULL, NULL,
+                        `source`, 0, 0.0, 'RECOVERY_MODEL', `updatedAtMs`
+                    FROM `recovered_hourly_app_screen`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `recovered_hourly_app_screen`")
+                db.execSQL("ALTER TABLE `recovered_hourly_app_screen_new` RENAME TO `recovered_hourly_app_screen`")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_recovered_hourly_app_screen_packageName_hourStartEpoch` ON `recovered_hourly_app_screen` (`packageName`, `hourStartEpoch`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_app_screen_localDate` ON `recovered_hourly_app_screen` (`localDate`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_app_screen_year_month_dayOfMonth` ON `recovered_hourly_app_screen` (`year`, `month`, `dayOfMonth`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_app_screen_hourStartEpoch` ON `recovered_hourly_app_screen` (`hourStartEpoch`)")
+
+                // 4. Rebuild recovered_hourly_device_screen with exact 25-column parity preserving all rows
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `recovered_hourly_device_screen_new` (
+                        `hourStartEpoch` INTEGER NOT NULL,
+                        `localDate` TEXT NOT NULL,
+                        `year` INTEGER NOT NULL,
+                        `month` INTEGER NOT NULL,
+                        `dayOfMonth` INTEGER NOT NULL,
+                        `hourOfDay` INTEGER NOT NULL,
+                        `screenOnMs` INTEGER NOT NULL,
+                        `screenOffMs` INTEGER NOT NULL,
+                        `wholeDeviceDischargeMah` REAL,
+                        `screenOnDischargeMah` REAL,
+                        `screenOffDischargeMah` REAL,
+                        `appAttributedMah` REAL,
+                        `unallocatedMah` REAL,
+                        `reconciliationAdjustmentMah` REAL,
+                        `totalEnergyJ` REAL,
+                        `screenOffEnergyJ` REAL,
+                        `wifiRxBytes` INTEGER,
+                        `wifiTxBytes` INTEGER,
+                        `mobileRxBytes` INTEGER,
+                        `mobileTxBytes` INTEGER,
+                        `quality` TEXT NOT NULL,
+                        `isSealed` INTEGER NOT NULL,
+                        `osScreenOnMs` INTEGER NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`hourStartEpoch`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `recovered_hourly_device_screen_new` (
+                        `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                        `screenOnMs`, `screenOffMs`, `wholeDeviceDischargeMah`, `screenOnDischargeMah`,
+                        `screenOffDischargeMah`, `appAttributedMah`, `unallocatedMah`, `reconciliationAdjustmentMah`,
+                        `totalEnergyJ`, `screenOffEnergyJ`, `wifiRxBytes`, `wifiTxBytes`, `mobileRxBytes`, `mobileTxBytes`,
+                        `quality`, `isSealed`, `osScreenOnMs`, `confidence`, `updatedAtMs`
+                    )
+                    SELECT
+                        `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                        `screenOnMs`, `screenOffMs`, NULL, NULL,
+                        NULL, NULL, NULL, NULL,
+                        NULL, NULL, NULL, NULL, NULL, NULL,
+                        `source`, 0, `osScreenOnMs`, 0.0, `updatedAtMs`
+                    FROM `recovered_hourly_device_screen`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `recovered_hourly_device_screen`")
+                db.execSQL("ALTER TABLE `recovered_hourly_device_screen_new` RENAME TO `recovered_hourly_device_screen`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_device_screen_localDate` ON `recovered_hourly_device_screen` (`localDate`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_device_screen_year_month_dayOfMonth` ON `recovered_hourly_device_screen` (`year`, `month`, `dayOfMonth`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_hourly_device_screen_hourOfDay` ON `recovered_hourly_device_screen` (`hourOfDay`)")
+
+                // 5. Companion recovered interval coverage ledger tables
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `recovered_coverage_hours` (
+                        `hourStartEpoch` INTEGER NOT NULL,
+                        `localDate` TEXT NOT NULL,
+                        `recoveredScreenIntervalsCompact` TEXT NOT NULL,
+                        `recoveredScreenOffIntervalsCompact` TEXT NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`hourStartEpoch`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_coverage_hours_localDate` ON `recovered_coverage_hours` (`localDate`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `recovered_app_coverage_hours` (
+                        `packageName` TEXT NOT NULL,
+                        `hourStartEpoch` INTEGER NOT NULL,
+                        `localDate` TEXT NOT NULL,
+                        `recoveredIntervalsCompact` TEXT NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`packageName`, `hourStartEpoch`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_app_coverage_hours_localDate` ON `recovered_app_coverage_hours` (`localDate`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_recovered_app_coverage_hours_hourStartEpoch` ON `recovered_app_coverage_hours` (`hourStartEpoch`)")
             }
         }
 
-        /** Align measured M tables with recovered H metric columns without altering existing values. */
         val MIGRATION_9_10 = object : Migration(9, 10) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                listOf(
-                    "`updatedAtMs` INTEGER",
-                    "`estimateConfidence` REAL",
-                    "`estimateSourceTier` TEXT",
-                    "`estimateModelVersion` INTEGER",
-                    "`estimatedAtMs` INTEGER"
-                ).forEach { db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN $it") }
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `boundaryScreenOffMah` REAL")
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `boundaryScreenOffEnergyJ` REAL")
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffMahUnavailable` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffIntervalCount` INTEGER NOT NULL DEFAULT 0")
 
-                listOf(
-                    "`updatedAtMs` INTEGER",
-                    "`osScreenOnMs` INTEGER",
-                    "`estimateConfidence` REAL",
-                    "`estimateModelVersion` INTEGER",
-                    "`estimatedAtMs` INTEGER"
-                ).forEach { db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN $it") }
-            }
-        }
-
-        /** Adds interval-level H provenance so later partial OS scans can append only genuinely new time. */
-        val MIGRATION_10_11 = object : Migration(10, 11) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `foregroundIntervalsCompact` TEXT")
-                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `screenOnIntervalsCompact` TEXT")
-                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `screenOffIntervalsCompact` TEXT")
-                db.execSQL("ALTER TABLE `recovered_hourly_app_screen` ADD COLUMN `foregroundIntervalsCompact` TEXT")
-                db.execSQL("ALTER TABLE `recovered_hourly_device_screen` ADD COLUMN `screenOnIntervalsCompact` TEXT")
-                db.execSQL("ALTER TABLE `recovered_hourly_device_screen` ADD COLUMN `screenOffIntervalsCompact` TEXT")
-            }
-        }
-
-        /** Separates authoritative daily device network totals from per-hour distribution rollups. */
-        val MIGRATION_11_12 = object : Migration(11, 12) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `daily_aggregates` ADD COLUMN `networkTotalsSource` TEXT NOT NULL DEFAULT 'HOURLY_ROLLUP'")
-                db.execSQL("ALTER TABLE `daily_aggregates` ADD COLUMN `networkTotalsUpdatedAtMs` INTEGER")
-            }
-        }
-
-        /** Tracks daily Wi-Fi and mobile snapshot provenance independently. */
-        val MIGRATION_12_13 = object : Migration(12, 13) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `daily_aggregates` ADD COLUMN `wifiNetworkTotalsSource` TEXT NOT NULL DEFAULT 'HOURLY_ROLLUP'")
-                db.execSQL("ALTER TABLE `daily_aggregates` ADD COLUMN `mobileNetworkTotalsSource` TEXT NOT NULL DEFAULT 'HOURLY_ROLLUP'")
-                // Older OS snapshots had one shared provenance label. Preserve that known status
-                // for both transports rather than silently downgrading either during migration.
-                db.execSQL("UPDATE `daily_aggregates` SET `wifiNetworkTotalsSource` = `networkTotalsSource`, `mobileNetworkTotalsSource` = `networkTotalsSource` WHERE `networkTotalsSource` IN ('OS_DEVICE_SUMMARY','OS_UID_FALLBACK','OS_MIXED_SUMMARY')")
-            }
-        }
-
-        /** Persists the exact OFF-boundary charge delta separately from sample-derived split weights. */
-        val MIGRATION_13_14 = object : Migration(13, 14) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryMah` REAL NOT NULL DEFAULT 0.0")
-            }
-        }
-
-        /** Distinguishes a valid zero-mAh boundary reading from a boundary that was unavailable. */
-        val MIGRATION_14_15 = object : Migration(14, 15) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryCaptured` INTEGER NOT NULL DEFAULT 0")
-            }
-        }
-
-        /** Marks individual sample intervals owned by an exact screen-off boundary delta. */
-        val MIGRATION_15_16 = object : Migration(15, 16) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `raw_battery_samples` ADD COLUMN `excludeMahFromAttribution` INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryDurationMs` INTEGER NOT NULL DEFAULT 0")
-                // In schema 15, a captured boundary was used only when no intermediate OFF
-                // samples covered that session span, so the existing OFF duration is its best
-                // recoverable covered-duration value.
-                db.execSQL("UPDATE `battery_sessions` SET `screenOffBoundaryDurationMs` = `screenOffMs` WHERE `screenOffBoundaryCaptured` = 1")
+                db.execSQL("ALTER TABLE `battery_session_checkpoints` ADD COLUMN `boundaryScreenOffMah` REAL")
+                db.execSQL("ALTER TABLE `battery_session_checkpoints` ADD COLUMN `boundaryScreenOffEnergyJ` REAL")
+                db.execSQL("ALTER TABLE `battery_session_checkpoints` ADD COLUMN `screenOffMahUnavailable` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `battery_session_checkpoints` ADD COLUMN `screenOffIntervalCount` INTEGER NOT NULL DEFAULT 0")
             }
         }
 
@@ -970,13 +1024,7 @@ abstract class SupremeOnDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10,
-                    MIGRATION_10_11,
-                    MIGRATION_11_12,
-                    MIGRATION_12_13,
-                    MIGRATION_13_14,
-                    MIGRATION_14_15,
-                    MIGRATION_15_16
+                    MIGRATION_9_10
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

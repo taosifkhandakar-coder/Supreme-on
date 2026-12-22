@@ -109,6 +109,7 @@ fun HomeScreen(
     val network by viewModel.liveNetwork.collectAsStateWithLifecycle()
     val health by viewModel.monitoringHealth.collectAsStateWithLifecycle()
     val todayAgg by viewModel.todayAggregate.collectAsStateWithLifecycle()
+    val todayMeasuredAgg by viewModel.todayMeasuredAggregate.collectAsStateWithLifecycle()
     val recent30 by viewModel.last30DaysAggregates.collectAsStateWithLifecycle()
     val topApps by viewModel.todayTopApps.collectAsStateWithLifecycle()
     val insights by viewModel.insights.collectAsStateWithLifecycle()
@@ -134,17 +135,28 @@ fun HomeScreen(
     val todayStr = TimeAndFormatUtils.todayLocalDate()
     val todayRecoveredScreenOnMs = recoveredDailyByDate[todayStr]?.screenOnMs ?: 0L
     val missingCorePerms = !health.permissions.accessibilityEnabled || !health.permissions.usageAccessGranted
-    val liveAppFgMs = (todayAgg?.combinedAppForegroundMs ?: 0L) + foreground.activeSessionElapsedMs
+    val measuredDbMs = todayMeasuredAgg?.screenOnMs ?: 0L
     val measuredScreenOnMs = maxOf(
-        todayAgg?.screenOnMs ?: 0L,
+        measuredDbMs,
         todayScreenOnLiveMs,
-        todayCounters.screenOnMs,
-        liveAppFgMs
+        todayCounters.screenOnMs
     )
+    val liveDeltaMs = (measuredScreenOnMs - measuredDbMs).coerceAtLeast(0L)
     val displayScreenOnMs = if (screenTimeMode == ScreenTimeDisplayMode.FULL) {
-        measuredScreenOnMs + todayRecoveredScreenOnMs
+        val dayCap = com.example.domain.ScreenTimeReconciler.dayLengthMs(todayStr)
+        val aggSnapshot = todayAgg
+        if (aggSnapshot != null) {
+            maxOf(measuredScreenOnMs, aggSnapshot.screenOnMs + liveDeltaMs).coerceAtMost(dayCap)
+        } else {
+            (measuredScreenOnMs + todayRecoveredScreenOnMs).coerceAtMost(dayCap)
+        }
     } else {
         measuredScreenOnMs
+    }
+    val displayRecoveredScreenOnMs = if (screenTimeMode == ScreenTimeDisplayMode.FULL) {
+        (displayScreenOnMs - measuredScreenOnMs).coerceAtLeast(0L)
+    } else {
+        0L
     }
     val liveAppAttributedMah: Double? = when {
         todayCounters.totalAppAttributedMah > 0.0 ->
@@ -577,14 +589,14 @@ fun HomeScreen(
                     label = "Screen-On Time",
                     value = TimeAndFormatUtils.formatDurationSeconds(displayScreenOnMs),
                     icon = Icons.Filled.Schedule,
-                    accent = if (screenTimeMode == ScreenTimeDisplayMode.FULL && todayRecoveredScreenOnMs > 0L) tc.amber else tc.cyan,
+                    accent = if (screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L) tc.amber else tc.cyan,
                     badge = when {
-                        screenTimeMode == ScreenTimeDisplayMode.FULL && todayRecoveredScreenOnMs > 0L -> "Full"
+                        screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L -> "Full"
                         else -> "Measured"
                     },
                     modifier = Modifier.testTag("home_activity_sot")
                 )
-                if (screenTimeMode == ScreenTimeDisplayMode.FULL && todayRecoveredScreenOnMs > 0L) {
+                if (screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -593,13 +605,13 @@ fun HomeScreen(
                     ) {
                         ProvenanceStackedBar(
                             measuredMs = measuredScreenOnMs,
-                            recoveredMs = todayRecoveredScreenOnMs,
+                            recoveredMs = displayRecoveredScreenOnMs,
                             mode = screenTimeMode,
                             maxMs = displayScreenOnMs.coerceAtLeast(1L),
                             heightDp = 7
                         )
                         Text(
-                            text = "Measured ${TimeAndFormatUtils.formatDurationSeconds(measuredScreenOnMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(todayRecoveredScreenOnMs)}",
+                            text = "Measured ${TimeAndFormatUtils.formatDurationSeconds(measuredScreenOnMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(displayRecoveredScreenOnMs)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = tc.textMuted
                         )
@@ -612,7 +624,7 @@ fun HomeScreen(
                     accent = avgVis.color(tc),
                     modifier = Modifier.testTag("home_activity_avg_sot")
                 )
-                val showEstBadgeToday = screenTimeMode == ScreenTimeDisplayMode.FULL && todayRecoveredScreenOnMs > 0L
+                val showEstBadgeToday = screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L
                 HorizontalActivityRowCard(
                     label = "Whole Discharge",
                     value = TimeAndFormatUtils.formatMah(liveWholeDischargeMah),

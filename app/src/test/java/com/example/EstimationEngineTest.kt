@@ -230,7 +230,11 @@ class EstimationEngineTest {
                     mobileRxBytes = null,
                     mobileTxBytes = null
                 )
-            )
+            ),
+            hasAuthoritativeDeviceWifiTotals = true,
+            hasAuthoritativeDeviceMobileTotals = true,
+            hasCompleteWifiUidAttribution = true,
+            hasCompleteMobileUidAttribution = true
         )
         val withOs = EstimationEngine.estimateRecoveredHours(
             profileSet = pHigh,

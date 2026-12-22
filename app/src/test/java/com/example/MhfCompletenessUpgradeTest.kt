@@ -302,7 +302,7 @@ class MhfCompletenessUpgradeTest {
             year = 2026, month = 12, dayOfMonth = 14, hourOfDay = 14,
             totalForegroundMs = 25 * 60_000L,
             sessionCount = 1,
-            source = MeasurementQuality.RECOVERED,
+            measurementQuality = MeasurementQuality.RECOVERED,
             updatedAtMs = hTarget
         )
         // Fresh buffer only started at +35m (mid-hour), so hTarget is NOT authoritative
@@ -530,7 +530,9 @@ class MhfCompletenessUpgradeTest {
                     deviceMobileTxBytes = null,
                     byPackage = mapOf(
                         "com.updater.app" to OsNetworkHourBytes(50_000L, 10_000L, null, null)
-                    )
+                    ),
+                    hasAuthoritativeDeviceWifiTotals = true,
+                    hasCompleteWifiUidAttribution = true
                 )
             ),
             nowMs = hOff + oneHourMs

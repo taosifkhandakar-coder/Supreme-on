@@ -64,6 +64,7 @@ class DurabilityAndFullModeFixTest {
 
     @After
     fun tearDown() {
+        kotlinx.coroutines.runBlocking { settingsStore.resetForTesting() }
         db.close()
     }
 

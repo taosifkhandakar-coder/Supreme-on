@@ -296,7 +296,7 @@ class SupremeOnUpdateV6UnitTest {
                 hourOfDay = 11,
                 totalForegroundMs = 30 * min,
                 sessionCount = 1,
-                source = MeasurementQuality.RECOVERED,
+                measurementQuality = MeasurementQuality.RECOVERED,
                 updatedAtMs = h10
             )
         )

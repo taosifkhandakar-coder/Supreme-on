@@ -3,6 +3,7 @@ package com.example.overlay
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -67,7 +68,7 @@ class FloatingNetActivityIndicatorController(
     private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
     private val windowManager: WindowManager? =
         appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + com.example.core.AppDispatchers.io)
 
     private val metricJobs = mutableMapOf<FloatingNetActivityMetric, Job>()
     @Volatile private var enabled: Boolean = false
@@ -96,6 +97,7 @@ class FloatingNetActivityIndicatorController(
     private val activePills = ArrayList<PillHolder>(FloatingNetActivityMath.MAX_CONCURRENT_PILLS)
     private var cachedHostWidthPx: Int = 0
     private var cachedHostHeightPx: Int = 0
+    private var cachedHostStyle: FloatingNetActivityStyle? = null
 
     // Single shared 30 FPS Choreographer loop
     private var frameLoopScheduled: Boolean = false
@@ -456,21 +458,66 @@ class FloatingNetActivityIndicatorController(
             ?: appContext.getDrawable(android.R.drawable.sym_def_app_icon)
     }
 
-    private fun ensureHostWindow(usableW: Int, usableH: Int): FrameLayout? {
+    private fun computeHostRect(
+        metrics: UsableMetrics,
+        activeStyle: FloatingNetActivityStyle
+    ): Rect {
+        val w = when (activeStyle) {
+            FloatingNetActivityStyle.EDGE_GLIDE -> dp(136).coerceAtMost((metrics.widthPx * 0.34f).toInt().coerceAtLeast(dp(96)))
+            FloatingNetActivityStyle.CURVED_DRIFT -> (metrics.widthPx / 3f).toInt().coerceAtLeast(dp(120))
+        }
+        val h = when (activeStyle) {
+            FloatingNetActivityStyle.EDGE_GLIDE -> {
+                val frac = if (metrics.widthPx > metrics.heightPx) {
+                    FloatingNetActivityMath.LANDSCAPE_EDGE_GLIDE_LIMIT
+                } else {
+                    FloatingNetActivityMath.PORTRAIT_EDGE_GLIDE_LIMIT
+                }
+                (metrics.heightPx * frac).toInt().coerceAtLeast(dp(96))
+            }
+            FloatingNetActivityStyle.CURVED_DRIFT -> {
+                val bottomAnchor = metrics.safeBottomInsetPx + (metrics.heightPx * 0.14f).toInt()
+                val upward = (metrics.heightPx * 0.18f).toInt().coerceIn(80, 260)
+                (bottomAnchor + upward + dp(52)).coerceAtMost(metrics.heightPx)
+            }
+        }
+        val right = (metrics.screenWidthPx - metrics.safeRightInsetPx).coerceAtLeast(w)
+        val bottom = metrics.screenHeightPx
+        val left = (right - w).coerceAtLeast(0)
+        val top = (bottom - h).coerceAtLeast(0)
+        return Rect(left, top, right, bottom)
+    }
+
+    private fun ensureHostWindow(metrics: UsableMetrics, activeStyle: FloatingNetActivityStyle): FrameLayout? {
         val wm = windowManager ?: return null
         if (!Settings.canDrawOverlays(appContext)) {
             removeHostWindow()
             return null
         }
 
+        val hostRect = computeHostRect(metrics, activeStyle)
+        val hostWidth = hostRect.width().coerceAtLeast(1)
+        val hostHeight = hostRect.height().coerceAtLeast(1)
+
         val existing = hostContainer
         if (existing != null) {
-            if (cachedHostWidthPx != usableW || cachedHostHeightPx != usableH) {
-                cachedHostWidthPx = usableW
-                cachedHostHeightPx = usableH
+            val resized = cachedHostWidthPx != hostWidth || cachedHostHeightPx != hostHeight || cachedHostStyle != activeStyle
+            if (resized) {
+                cachedHostWidthPx = hostWidth
+                cachedHostHeightPx = hostHeight
+                cachedHostStyle = activeStyle
                 hostParams?.let { lp ->
-                    lp.width = computeHostWidthPx(usableW)
-                    lp.height = usableH
+                    lp.width = hostWidth
+                    lp.height = hostHeight
+                    lp.alpha = OverlayOpacityCoordinator.registerOrUpdate(
+                        context = appContext,
+                        id = OverlayOpacityCoordinator.ID_NET_ACTIVITY,
+                        rectPx = hostRect,
+                        requestedAlpha = 1.0f,
+                        touchThrough = true
+                    ) { nextAlpha ->
+                        applyHostAlphaOnMainThread(nextAlpha)
+                    }
                     runCatching { wm.updateViewLayout(existing, lp) }
                 }
             }
@@ -492,10 +539,19 @@ class FloatingNetActivityIndicatorController(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val hostWidth = computeHostWidthPx(usableW)
+        val coordinatedAlpha = OverlayOpacityCoordinator.registerOrUpdate(
+            context = appContext,
+            id = OverlayOpacityCoordinator.ID_NET_ACTIVITY,
+            rectPx = hostRect,
+            requestedAlpha = 1.0f,
+            touchThrough = true
+        ) { nextAlpha ->
+            applyHostAlphaOnMainThread(nextAlpha)
+        }
+
         val lp = WindowManager.LayoutParams(
             hostWidth,
-            usableH,
+            hostHeight,
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -504,8 +560,9 @@ class FloatingNetActivityIndicatorController(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.END
-            x = 0
+            x = metrics.safeRightInsetPx
             y = 0
+            alpha = coordinatedAlpha
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
             }
@@ -515,18 +572,35 @@ class FloatingNetActivityIndicatorController(
             wm.addView(container, lp)
             hostContainer = container
             hostParams = lp
-            cachedHostWidthPx = usableW
-            cachedHostHeightPx = usableH
+            cachedHostWidthPx = hostWidth
+            cachedHostHeightPx = hostHeight
+            cachedHostStyle = activeStyle
             container
         } catch (_: Exception) {
+            OverlayOpacityCoordinator.unregister(appContext, OverlayOpacityCoordinator.ID_NET_ACTIVITY)
             hostContainer = null
             hostParams = null
+            cachedHostStyle = null
             null
         }
     }
 
-    private fun computeHostWidthPx(usableW: Int): Int =
-        (usableW * 0.48f).toInt().coerceAtLeast(dp(180))
+    private fun applyHostAlphaOnMainThread(nextAlpha: Float) {
+        val runUpdate = Runnable {
+            val view = hostContainer ?: return@Runnable
+            val lp = hostParams ?: return@Runnable
+            val wm = windowManager ?: return@Runnable
+            if (kotlin.math.abs(lp.alpha - nextAlpha) > 0.005f) {
+                lp.alpha = nextAlpha
+                runCatching { wm.updateViewLayout(view, lp) }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runUpdate.run()
+        } else {
+            mainHandler.post(runUpdate)
+        }
+    }
 
     private fun acquirePillHolder(): PillHolder {
         pillPool.pollFirst()?.let { return it }
@@ -596,7 +670,7 @@ class FloatingNetActivityIndicatorController(
         }
         val wm = windowManager ?: return
         val metrics = computeUsableMetrics(wm)
-        val container = ensureHostWindow(metrics.widthPx, metrics.heightPx) ?: return
+        val container = ensureHostWindow(metrics, activeStyle) ?: return
 
         if (activePills.size >= FloatingNetActivityMath.MAX_CONCURRENT_PILLS) {
             val oldest = activePills.removeAt(0)
@@ -745,11 +819,13 @@ class FloatingNetActivityIndicatorController(
     }
 
     private fun removeHostWindow() {
+        OverlayOpacityCoordinator.unregister(appContext, OverlayOpacityCoordinator.ID_NET_ACTIVITY)
         val v = hostContainer
         hostContainer = null
         hostParams = null
         cachedHostWidthPx = 0
         cachedHostHeightPx = 0
+        cachedHostStyle = null
         if (v != null && windowManager != null) {
             try {
                 windowManager.removeViewImmediate(v)
@@ -767,6 +843,8 @@ class FloatingNetActivityIndicatorController(
     private data class UsableMetrics(
         val widthPx: Int,
         val heightPx: Int,
+        val screenWidthPx: Int,
+        val screenHeightPx: Int,
         val safeRightInsetPx: Int,
         val safeBottomInsetPx: Int
     )
@@ -781,6 +859,8 @@ class FloatingNetActivityIndicatorController(
             UsableMetrics(
                 widthPx = (bounds.width() - insets.left - insets.right).coerceAtLeast(1),
                 heightPx = (bounds.height() - insets.top - insets.bottom).coerceAtLeast(1),
+                screenWidthPx = bounds.width().coerceAtLeast(1),
+                screenHeightPx = bounds.height().coerceAtLeast(1),
                 safeRightInsetPx = insets.right.coerceAtLeast(0),
                 safeBottomInsetPx = insets.bottom.coerceAtLeast(0)
             )
@@ -789,6 +869,8 @@ class FloatingNetActivityIndicatorController(
             UsableMetrics(
                 widthPx = dm.widthPixels.coerceAtLeast(1),
                 heightPx = dm.heightPixels.coerceAtLeast(1),
+                screenWidthPx = dm.widthPixels.coerceAtLeast(1),
+                screenHeightPx = dm.heightPixels.coerceAtLeast(1),
                 safeRightInsetPx = 0,
                 safeBottomInsetPx = dp(24)
             )

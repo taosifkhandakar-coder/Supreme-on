@@ -8,7 +8,6 @@ import com.example.data.db.AppIdentityEntity
 import com.example.data.db.BatteryHealthRecordEntity
 import com.example.data.db.BatterySessionEntity
 import com.example.data.db.DailyAggregateEntity
-import com.example.data.db.NetworkTotalsSource
 import com.example.data.db.EstimatedDailyEntity
 import com.example.data.db.EstimatedHourlyAppEntity
 import com.example.data.db.EstimatedHourlyDeviceEntity
@@ -29,6 +28,8 @@ import com.example.data.db.RawForegroundSessionEntity
 import com.example.data.db.RawScreenSessionEntity
 import com.example.data.db.SupremeOnDatabase
 import com.example.data.db.MeasuredCoverageHourEntity
+import com.example.data.db.RecoveredAppCoverageHourEntity
+import com.example.data.db.RecoveredCoverageHourEntity
 import com.example.data.db.RecoveredDailyScreenEntity
 import com.example.data.db.RecoveredHourlyAppScreenEntity
 import com.example.data.db.RecoveredHourlyDeviceScreenEntity
@@ -700,6 +701,19 @@ class BackupAndExportManager(
                         }
                     }
 
+                    // Reconcile unsealed recovered rows immediately against newly merged measured
+                    // hourly aggregates & coverage ledger. Sealed hours are strictly preserved.
+                    val reconcileDates = buildSet {
+                        addAll(baseReport.datesWithNewHourlyData)
+                        existing.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        existing.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        incoming.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        incoming.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                    }
+                    if (reconcileDates.isNotEmpty()) {
+                        aggregationEngine.reconcileUnsealedRecoveredForDates(reconcileDates)
+                    }
+
                     var restoredSettingsCount = 0
                     var settingsApplied = false
                     settingsStore.update { cur ->
@@ -1056,8 +1070,7 @@ class BackupAndExportManager(
                     powerSource = c.str("powerSource"),
                     isScreenOn = c.bool("isScreenOn"),
                     foregroundPackage = c.strOrNull("foregroundPackage"),
-                    gapBeforeMs = c.lng("gapBeforeMs"),
-                    excludeMahFromAttribution = c.bool("excludeMahFromAttribution")
+                    gapBeforeMs = c.lng("gapBeforeMs")
                 )
             } else emptyList()
 
@@ -1083,12 +1096,10 @@ class BackupAndExportManager(
                     mobileRxBytes = c.lngOrNull("mobileRxBytes"),
                     mobileTxBytes = c.lngOrNull("mobileTxBytes"),
                     measurementQuality = c.str("measurementQuality", MeasurementQuality.ESTIMATED),
-                    updatedAtMs = c.lngOrNull("updatedAtMs"),
-                    estimateConfidence = c.dblOrNull("estimateConfidence"),
-                    estimateSourceTier = c.strOrNull("estimateSourceTier"),
-                    estimateModelVersion = c.intOrNull("estimateModelVersion"),
-                    estimatedAtMs = c.lngOrNull("estimatedAtMs"),
-                    foregroundIntervalsCompact = c.strOrNull("foregroundIntervalsCompact")
+                    isSealed = c.bool("isSealed"),
+                    confidence = c.dblOrNull("confidence") ?: 1.0,
+                    sourceTier = c.str("sourceTier", MeasurementQuality.MEASURED),
+                    updatedAtMs = c.lng("updatedAtMs")
                 )
             } else emptyList()
 
@@ -1115,13 +1126,10 @@ class BackupAndExportManager(
                     mobileRxBytes = c.lngOrNull("mobileRxBytes"),
                     mobileTxBytes = c.lngOrNull("mobileTxBytes"),
                     quality = c.str("quality", MeasurementQuality.MEASURED),
-                    updatedAtMs = c.lngOrNull("updatedAtMs"),
-                    osScreenOnMs = c.lngOrNull("osScreenOnMs"),
-                    estimateConfidence = c.dblOrNull("estimateConfidence"),
-                    estimateModelVersion = c.intOrNull("estimateModelVersion"),
-                    estimatedAtMs = c.lngOrNull("estimatedAtMs"),
-                    screenOnIntervalsCompact = c.strOrNull("screenOnIntervalsCompact"),
-                    screenOffIntervalsCompact = c.strOrNull("screenOffIntervalsCompact")
+                    isSealed = c.bool("isSealed"),
+                    osScreenOnMs = c.lng("osScreenOnMs"),
+                    confidence = c.dblOrNull("confidence") ?: 1.0,
+                    updatedAtMs = c.lng("updatedAtMs")
                 )
             } else emptyList()
 
@@ -1146,11 +1154,7 @@ class BackupAndExportManager(
                     wifiTxBytes = c.lngOrNull("wifiTxBytes"),
                     mobileRxBytes = c.lngOrNull("mobileRxBytes"),
                     mobileTxBytes = c.lngOrNull("mobileTxBytes"),
-                    usbConnectionsCount = c.integer("usbConnectionsCount"),
-                    networkTotalsSource = c.str("networkTotalsSource", NetworkTotalsSource.HOURLY_ROLLUP),
-                    networkTotalsUpdatedAtMs = c.lngOrNull("networkTotalsUpdatedAtMs"),
-                    wifiNetworkTotalsSource = c.str("wifiNetworkTotalsSource", c.str("networkTotalsSource", NetworkTotalsSource.HOURLY_ROLLUP)),
-                    mobileNetworkTotalsSource = c.str("mobileNetworkTotalsSource", c.str("networkTotalsSource", NetworkTotalsSource.HOURLY_ROLLUP))
+                    usbConnectionsCount = c.integer("usbConnectionsCount")
                 )
             } else emptyList()
 
@@ -1172,10 +1176,6 @@ class BackupAndExportManager(
                     screenOffMs = c.lng("screenOffMs"),
                     screenOnMah = c.dblOrNull("screenOnMah"),
                     screenOffMah = c.dblOrNull("screenOffMah"),
-                    screenOffBoundaryMah = c.dblOrNull("screenOffBoundaryMah") ?: 0.0,
-                    screenOffBoundaryDurationMs = c.lngOrNull("screenOffBoundaryDurationMs")
-                        ?: if (c.bool("screenOffBoundaryCaptured")) c.lng("screenOffMs") else 0L,
-                    screenOffBoundaryCaptured = c.bool("screenOffBoundaryCaptured"),
                     screenOnEnergyJ = c.dblOrNull("screenOnEnergyJ"),
                     screenOffEnergyJ = c.dblOrNull("screenOffEnergyJ"),
                     powerSource = c.str("powerSource"),
@@ -1200,7 +1200,11 @@ class BackupAndExportManager(
                     estimatedCapacityMah = c.dblOrNull("estimatedCapacityMah"),
                     eligibilityReason = c.str("eligibilityReason"),
                     compressedProfileJson = c.str("compressedProfileJson"),
-                    isFinalized = c.bool("isFinalized")
+                    isFinalized = c.bool("isFinalized"),
+                    boundaryScreenOffMah = c.dblOrNull("boundaryScreenOffMah"),
+                    boundaryScreenOffEnergyJ = c.dblOrNull("boundaryScreenOffEnergyJ"),
+                    screenOffMahUnavailable = c.bool("screenOffMahUnavailable"),
+                    screenOffIntervalCount = c.integer("screenOffIntervalCount")
                 )
             } else emptyList()
 
@@ -1418,7 +1422,29 @@ class BackupAndExportManager(
                 )
             } else emptyList()
 
+            val recoveredCoverage = if (has("recovered_coverage_hours")) queryList(sdb, "SELECT * FROM recovered_coverage_hours") { c ->
+                RecoveredCoverageHourEntity(
+                    hourStartEpoch = c.lng("hourStartEpoch"),
+                    localDate = c.str("localDate"),
+                    recoveredScreenIntervalsCompact = c.str("recoveredScreenIntervalsCompact"),
+                    recoveredScreenOffIntervalsCompact = c.str("recoveredScreenOffIntervalsCompact"),
+                    updatedAtMs = c.lng("updatedAtMs")
+                )
+            } else emptyList()
+
+            val recoveredAppCoverage = if (has("recovered_app_coverage_hours")) queryList(sdb, "SELECT * FROM recovered_app_coverage_hours") { c ->
+                RecoveredAppCoverageHourEntity(
+                    packageName = c.str("packageName"),
+                    hourStartEpoch = c.lng("hourStartEpoch"),
+                    localDate = c.str("localDate"),
+                    recoveredIntervalsCompact = c.str("recoveredIntervalsCompact"),
+                    updatedAtMs = c.lng("updatedAtMs")
+                )
+            } else emptyList()
+
             val recoveredApps = if (has("recovered_hourly_app_screen")) queryList(sdb, "SELECT * FROM recovered_hourly_app_screen") { c ->
+                val legacySource = c.strOrNull("source")
+                val qual = c.str("measurementQuality", legacySource ?: MeasurementQuality.RECOVERED)
                 RecoveredHourlyAppScreenEntity(
                     id = c.lng("id"),
                     packageName = c.str("packageName"),
@@ -1429,27 +1455,27 @@ class BackupAndExportManager(
                     dayOfMonth = c.integer("dayOfMonth"),
                     hourOfDay = c.integer("hourOfDay"),
                     totalForegroundMs = c.lng("totalForegroundMs"),
+                    onBatteryForegroundMs = c.lng("onBatteryForegroundMs"),
+                    chargingForegroundMs = c.lng("chargingForegroundMs"),
                     sessionCount = c.integer("sessionCount"),
-                    source = c.str("source", MeasurementQuality.RECOVERED),
-                    updatedAtMs = c.lng("updatedAtMs"),
-                    onBatteryForegroundMs = c.lngOrNull("onBatteryForegroundMs"),
-                    chargingForegroundMs = c.lngOrNull("chargingForegroundMs"),
-                    launchCount = c.intOrNull("launchCount"),
+                    launchCount = c.integer("launchCount"),
                     attributedMah = c.dblOrNull("attributedMah"),
                     attributedEnergyJ = c.dblOrNull("attributedEnergyJ"),
                     wifiRxBytes = c.lngOrNull("wifiRxBytes"),
                     wifiTxBytes = c.lngOrNull("wifiTxBytes"),
                     mobileRxBytes = c.lngOrNull("mobileRxBytes"),
                     mobileTxBytes = c.lngOrNull("mobileTxBytes"),
-                    estimateConfidence = c.dblOrNull("estimateConfidence"),
-                    estimateSourceTier = c.strOrNull("estimateSourceTier"),
-                    estimateModelVersion = c.intOrNull("estimateModelVersion"),
-                    estimatedAtMs = c.lngOrNull("estimatedAtMs"),
-                    foregroundIntervalsCompact = c.strOrNull("foregroundIntervalsCompact")
+                    measurementQuality = qual,
+                    isSealed = c.bool("isSealed"),
+                    confidence = c.dblOrNull("confidence") ?: 0.0,
+                    sourceTier = c.str("sourceTier", EstimationSourceTiers.RECOVERY_MODEL),
+                    updatedAtMs = c.lng("updatedAtMs")
                 )
             } else emptyList()
 
             val recoveredDevs = if (has("recovered_hourly_device_screen")) queryList(sdb, "SELECT * FROM recovered_hourly_device_screen") { c ->
+                val legacySource = c.strOrNull("source")
+                val qual = c.str("quality", legacySource ?: MeasurementQuality.RECOVERED)
                 RecoveredHourlyDeviceScreenEntity(
                     hourStartEpoch = c.lng("hourStartEpoch"),
                     localDate = c.str("localDate"),
@@ -1459,9 +1485,6 @@ class BackupAndExportManager(
                     hourOfDay = c.integer("hourOfDay"),
                     screenOnMs = c.lng("screenOnMs"),
                     screenOffMs = c.lng("screenOffMs"),
-                    source = c.str("source", MeasurementQuality.RECOVERED),
-                    updatedAtMs = c.lng("updatedAtMs"),
-                    osScreenOnMs = c.lng("osScreenOnMs"),
                     wholeDeviceDischargeMah = c.dblOrNull("wholeDeviceDischargeMah"),
                     screenOnDischargeMah = c.dblOrNull("screenOnDischargeMah"),
                     screenOffDischargeMah = c.dblOrNull("screenOffDischargeMah"),
@@ -1474,11 +1497,11 @@ class BackupAndExportManager(
                     wifiTxBytes = c.lngOrNull("wifiTxBytes"),
                     mobileRxBytes = c.lngOrNull("mobileRxBytes"),
                     mobileTxBytes = c.lngOrNull("mobileTxBytes"),
-                    estimateConfidence = c.dblOrNull("estimateConfidence"),
-                    estimateModelVersion = c.intOrNull("estimateModelVersion"),
-                    estimatedAtMs = c.lngOrNull("estimatedAtMs"),
-                    screenOnIntervalsCompact = c.strOrNull("screenOnIntervalsCompact"),
-                    screenOffIntervalsCompact = c.strOrNull("screenOffIntervalsCompact")
+                    quality = qual,
+                    isSealed = c.bool("isSealed"),
+                    osScreenOnMs = c.lng("osScreenOnMs"),
+                    confidence = c.dblOrNull("confidence") ?: 0.0,
+                    updatedAtMs = c.lng("updatedAtMs")
                 )
             } else emptyList()
 
@@ -1683,6 +1706,8 @@ class BackupAndExportManager(
                 monitoringSessionAppUsage = monitoringSessionApps,
                 monitoringIntervalAppUsage = monitoringIntervalApps,
                 measuredCoverageHours = measuredCoverage,
+                recoveredCoverageHours = recoveredCoverage,
+                recoveredAppCoverageHours = recoveredAppCoverage,
                 recoveredHourlyAppScreen = recoveredApps,
                 recoveredHourlyDeviceScreen = recoveredDevs,
                 recoveredDailyScreen = recoveredDaily,

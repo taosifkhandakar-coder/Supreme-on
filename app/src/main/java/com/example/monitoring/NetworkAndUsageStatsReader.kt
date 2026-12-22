@@ -47,9 +47,7 @@ data class DeviceNetworkWindowTotals(
     val tetheringWifiRxBytes: Long = 0L,
     val tetheringWifiTxBytes: Long = 0L,
     val tetheringMobileRxBytes: Long = 0L,
-    val tetheringMobileTxBytes: Long = 0L,
-    val wifiDeviceSummaryAvailable: Boolean = false,
-    val mobileDeviceSummaryAvailable: Boolean = false
+    val tetheringMobileTxBytes: Long = 0L
 ) {
     val tetheringTotalBytes: Long
         get() = tetheringWifiRxBytes + tetheringWifiTxBytes + tetheringMobileRxBytes + tetheringMobileTxBytes
@@ -70,13 +68,32 @@ class NetworkAndUsageStatsReader(private val context: Context) {
         const val PKG_REMOVED = "system.uid.removed"
         const val PKG_SYSTEM_OS = "system.uid.0"
 
-        /** Whole-device OS summary is the authority; UID totals are fallback attribution only. */
-        internal fun selectDeviceOrUidTotal(
-            deviceSummaryBytes: Long?,
-            uidSummaryBytes: Long,
-            explicitTetherFallbackBytes: Long
-        ): Long = deviceSummaryBytes?.coerceAtLeast(0L)
-            ?: (uidSummaryBytes.coerceAtLeast(0L) + explicitTetherFallbackBytes.coerceAtLeast(0L))
+        /**
+         * Prefer Android's device-wide counter whenever it was successfully queried.
+         * A sum of UID buckets is an attribution view, not a safe replacement for the
+         * device counter: OEM accounting can expose overlapping or differently bucketed UIDs.
+         */
+        internal fun resolveAuthoritativeDeviceBytes(uidSumBytes: Long, deviceBytes: Long?): Long =
+            (deviceBytes ?: uidSumBytes).coerceAtLeast(0L)
+
+        internal fun shouldCommitUidSnapshot(queryCompleted: Boolean, hasBuckets: Boolean): Boolean =
+            queryCompleted && hasBuckets
+
+        internal fun hasCompleteDeviceHourlySnapshots(
+            targetHours: Set<Long>,
+            snapshots: Map<Long, OsNetworkHourSnapshot>
+        ): Boolean {
+            if (targetHours.isEmpty()) return false
+            return targetHours.all { hourStart ->
+                val snapshot = snapshots[hourStart] ?: return@all false
+                snapshot.hasAuthoritativeDeviceWifiTotals &&
+                    snapshot.hasAuthoritativeDeviceMobileTotals &&
+                    snapshot.deviceWifiRxBytes != null &&
+                    snapshot.deviceWifiTxBytes != null &&
+                    snapshot.deviceMobileRxBytes != null &&
+                    snapshot.deviceMobileTxBytes != null
+            }
+        }
 
         fun resolveUidPackageKey(uid: Int, packages: List<String>): String? {
             if (packages.isNotEmpty()) return packages.first()
@@ -359,6 +376,9 @@ class NetworkAndUsageStatsReader(private val context: Context) {
             var wifiTxTotal = 0L
             var wifiSawTethering = false
             var wifiAvailable = false
+            // Stage the entire transport query so an iterator failure cannot leave a partial
+            // UID map that is later mistaken for a complete summary.
+            val wifiUidStage = mutableMapOf<Int, LongArray>()
             try {
                 var wifiStats: NetworkStats? = null
                 try {
@@ -387,15 +407,25 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                         if (bucket.uid == NetworkStats.Bucket.UID_TETHERING) {
                             wifiSawTethering = true
                         }
-                        val arr = uidMap.getOrPut(bucket.uid) { LongArray(4) }
+                        val arr = wifiUidStage.getOrPut(bucket.uid) { LongArray(4) }
                         arr[0] += rx
                         arr[1] += tx
+                    }
+                    // Commit only after the full iterator completes.
+                    for ((uid, values) in wifiUidStage) {
+                        val arr = uidMap.getOrPut(uid) { LongArray(4) }
+                        arr[0] += values[0]
+                        arr[1] += values[1]
                     }
                     wifiAvailable = true
                 } finally {
                     runCatching { wifiStats?.close() }
                 }
             } catch (_: Exception) {
+                wifiRxTotal = 0L
+                wifiTxTotal = 0L
+                wifiSawTethering = false
+                wifiUidStage.clear()
                 wifiAvailable = false
             }
 
@@ -431,9 +461,8 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                             tTx += cTx
                         }
                         if (tRx > 0L || tTx > 0L) {
-                            val arr = uidMap.getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(4) }
-                            arr[0] += tRx
-                            arr[1] += tTx
+                            // Hold the special UID separately until the device-wide total is
+                            // known. It may already be represented in another OEM UID bucket.
                             wifiFallbackTetherRx = tRx
                             wifiFallbackTetherTx = tTx
                             wifiAvailable = true
@@ -449,6 +478,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
             var mobTxTotal = 0L
             var mobSawTethering = false
             var mobAvailable = false
+            val mobUidStage = mutableMapOf<Int, LongArray>()
             try {
                 var mobStats: NetworkStats? = null
                 try {
@@ -477,15 +507,24 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                         if (bucket.uid == NetworkStats.Bucket.UID_TETHERING) {
                             mobSawTethering = true
                         }
-                        val arr = uidMap.getOrPut(bucket.uid) { LongArray(4) }
+                        val arr = mobUidStage.getOrPut(bucket.uid) { LongArray(4) }
                         arr[2] += rx
                         arr[3] += tx
+                    }
+                    for ((uid, values) in mobUidStage) {
+                        val arr = uidMap.getOrPut(uid) { LongArray(4) }
+                        arr[2] += values[2]
+                        arr[3] += values[3]
                     }
                     mobAvailable = true
                 } finally {
                     runCatching { mobStats?.close() }
                 }
             } catch (_: Exception) {
+                mobRxTotal = 0L
+                mobTxTotal = 0L
+                mobSawTethering = false
+                mobUidStage.clear()
                 mobAvailable = false
             }
 
@@ -521,9 +560,6 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                             tTx += cTx
                         }
                         if (tRx > 0L || tTx > 0L) {
-                            val arr = uidMap.getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(4) }
-                            arr[2] += tRx
-                            arr[3] += tTx
                             mobFallbackTetherRx = tRx
                             mobFallbackTetherTx = tTx
                             mobAvailable = true
@@ -535,8 +571,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                 }
             }
 
-            // Whole-device hourly snapshot. It remains separate from per-UID attribution and is
-            // authoritative for the device row whenever the API returns a bucket (including zero).
+            // Device-wide authoritative total. UID summaries are retained separately for attribution.
             var devWifiRx: Long? = null
             var devWifiTx: Long? = null
             try {
@@ -557,10 +592,23 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                 }
             } catch (_: Exception) {
             }
-            // Device summary wins exactly when available. UID totals are attribution fallback only;
-            // max(uid, device) would let a duplicated/inflated UID breakdown inflate device totals.
-            wifiRxTotal = selectDeviceOrUidTotal(devWifiRx, wifiRxTotal, wifiFallbackTetherRx)
-            wifiTxTotal = selectDeviceOrUidTotal(devWifiTx, wifiTxTotal, wifiFallbackTetherTx)
+            if (devWifiRx != null && devWifiTx != null) {
+                // querySummaryForDevice is the device total, not merely a lower bound.
+                wifiRxTotal = resolveAuthoritativeDeviceBytes(wifiRxTotal, devWifiRx)
+                wifiTxTotal = resolveAuthoritativeDeviceBytes(wifiTxTotal, devWifiTx)
+            } else {
+                // Device-wide query unavailable: retain the best UID-based estimate, including
+                // the separately queried tether UID when the normal summary omitted it.
+                wifiRxTotal += wifiFallbackTetherRx
+                wifiTxTotal += wifiFallbackTetherTx
+            }
+            if (!wifiSawTethering && (wifiFallbackTetherRx > 0L || wifiFallbackTetherTx > 0L)) {
+                // Keep the complete OS special-UID value for app attribution. It must not
+                // alter a successful device-wide total or be clipped to a residual.
+                val arr = uidMap.getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(4) }
+                arr[0] += wifiFallbackTetherRx
+                arr[1] += wifiFallbackTetherTx
+            }
 
             var devMobRx: Long? = null
             var devMobTx: Long? = null
@@ -582,8 +630,19 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                 }
             } catch (_: Exception) {
             }
-            mobRxTotal = selectDeviceOrUidTotal(devMobRx, mobRxTotal, mobFallbackTetherRx)
-            mobTxTotal = selectDeviceOrUidTotal(devMobTx, mobTxTotal, mobFallbackTetherTx)
+            if (devMobRx != null && devMobTx != null) {
+                mobRxTotal = resolveAuthoritativeDeviceBytes(mobRxTotal, devMobRx)
+                mobTxTotal = resolveAuthoritativeDeviceBytes(mobTxTotal, devMobTx)
+            } else {
+                mobRxTotal += mobFallbackTetherRx
+                mobTxTotal += mobFallbackTetherTx
+            }
+            if (!mobSawTethering && (mobFallbackTetherRx > 0L || mobFallbackTetherTx > 0L)) {
+                // Preserve the complete OS special-UID value for app attribution.
+                val arr = uidMap.getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(4) }
+                arr[2] += mobFallbackTetherRx
+                arr[3] += mobFallbackTetherTx
+            }
 
             val tetherArr = uidMap[NetworkStats.Bucket.UID_TETHERING]
             val perUid = uidMap.mapValues { (uid, arr) ->
@@ -606,9 +665,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                 tetheringWifiRxBytes = tetherArr?.get(0) ?: 0L,
                 tetheringWifiTxBytes = tetherArr?.get(1) ?: 0L,
                 tetheringMobileRxBytes = tetherArr?.get(2) ?: 0L,
-                tetheringMobileTxBytes = tetherArr?.get(3) ?: 0L,
-                wifiDeviceSummaryAvailable = devWifiRx != null && devWifiTx != null,
-                mobileDeviceSummaryAvailable = devMobRx != null && devMobTx != null
+                tetheringMobileTxBytes = tetherArr?.get(3) ?: 0L
             )
         } catch (_: Exception) {
             DeviceNetworkWindowTotals(null, null, null, null, emptyMap(), false)
@@ -729,7 +786,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                     try {
                         stats = nsm.queryDetailsForUid(networkType, null, clampedStart, endMs, uid)
                         val bucket = NetworkStats.Bucket()
-                        while (stats?.hasNextBucket() == true) {
+                        while (stats.hasNextBucket()) {
                             stats.getNextBucket(bucket)
                             if (bucket.rxBytes == 0L && bucket.txBytes == 0L) continue
                             val repTs = bucket.startTimeStamp.coerceIn(clampedStart, endMs)
@@ -799,29 +856,69 @@ class NetworkAndUsageStatsReader(private val context: Context) {
         }
         try {
             val nsm = context.getSystemService(Context.NETWORK_STATS_SERVICE) as NetworkStatsManager
-            // hourStart -> [UID wifiRx, UID wifiTx, UID mobileRx, UID mobileTx,
-            //               UID wifiSeen, UID mobileSeen, device wifiRx, device wifiTx,
-            //               device mobileRx, device mobileTx, device wifiAvailable, device mobileAvailable]
-            // Device totals and UID attribution are intentionally kept separate: they are not additive sources.
+            // hourStart -> [wifiRx, wifiTx, mobileRx, mobileTx, wifiSeen, mobileSeen,
+            //               wifiDeviceSummarySeen, mobileDeviceSummarySeen]
+            // UID sums remain a fallback for estimation, but main device rollups require summary flags.
             val devByHour = mutableMapOf<Long, LongArray>()
-            val wifiUidCoverage = mutableSetOf<Long>()
-            val mobileUidCoverage = mutableSetOf<Long>()
-            // hourStart -> (uid -> [wifiRx, wifiTx, mobRx, mobTx, wifiSeen(0/1), mobSeen(0/1)])
             val uidByHour = mutableMapOf<Long, MutableMap<Int, LongArray>>()
             val uidPackagesCache = mutableMapOf<Int, List<String>>()
+            // [wifi UID query complete, mobile UID query complete] per hour.
+            val uidCompleteByHour = mutableMapOf<Long, BooleanArray>()
 
-            fun record(hourStart: Long, uid: Int, isWifi: Boolean, rx: Long, tx: Long) {
+            fun markUidQueryComplete(hourStart: Long, isWifi: Boolean) {
+                val flags = uidCompleteByHour.getOrPut(hourStart) { BooleanArray(2) }
+                flags[if (isWifi) 0 else 1] = true
+            }
+
+            fun stageUid(
+                target: MutableMap<Long, MutableMap<Int, LongArray>>,
+                hourStart: Long,
+                uid: Int,
+                isWifi: Boolean,
+                rx: Long,
+                tx: Long
+            ) {
                 val safeRx = rx.coerceAtLeast(0L)
                 val safeTx = tx.coerceAtLeast(0L)
-                val d = devByHour.getOrPut(hourStart) { LongArray(12) }
-                val uMap = uidByHour.getOrPut(hourStart) { mutableMapOf() }
-                val u = uMap.getOrPut(uid) { LongArray(6) }
+                if (safeRx == 0L && safeTx == 0L) return
+                val u = target.getOrPut(hourStart) { mutableMapOf() }
+                    .getOrPut(uid) { LongArray(6) }
                 if (isWifi) {
-                    d[0] += safeRx; d[1] += safeTx; d[4] = 1L
-                    u[0] += safeRx; u[1] += safeTx; u[4] = 1L
+                    u[0] += safeRx
+                    u[1] += safeTx
+                    u[4] = 1L
                 } else {
-                    d[2] += safeRx; d[3] += safeTx; d[5] = 1L
-                    u[2] += safeRx; u[3] += safeTx; u[5] = 1L
+                    u[2] += safeRx
+                    u[3] += safeTx
+                    u[5] = 1L
+                }
+            }
+
+            fun commitUidStage(
+                staged: Map<Long, Map<Int, LongArray>>,
+                isWifi: Boolean
+            ) {
+                for ((hourStart, stagedUids) in staged) {
+                    val device = devByHour.getOrPut(hourStart) { LongArray(8) }
+                    for ((uid, values) in stagedUids) {
+                        val target = uidByHour.getOrPut(hourStart) { mutableMapOf() }
+                            .getOrPut(uid) { LongArray(6) }
+                        if (isWifi) {
+                            target[0] += values[0]
+                            target[1] += values[1]
+                            target[4] = 1L
+                            device[0] += values[0]
+                            device[1] += values[1]
+                            device[4] = 1L
+                        } else {
+                            target[2] += values[2]
+                            target[3] += values[3]
+                            target[5] = 1L
+                            device[2] += values[2]
+                            device[3] += values[3]
+                            device[5] = 1L
+                        }
+                    }
                 }
             }
 
@@ -829,21 +926,18 @@ class NetworkAndUsageStatsReader(private val context: Context) {
             val windowHourSet = TimeAndFormatUtils.splitAcrossLocalHours(startMs, endMs)
                 .map { it.hourStartEpoch }
                 .toSet()
-            val candidateHours = (if (targetHours.isNotEmpty()) targetHours else windowHourSet)
-                .intersect(windowHourSet)
-            if (candidateHours.isEmpty()) return@withContext emptyMap()
-            candidateHours.forEach { devByHour[it] = LongArray(12) }
 
             fun ingestTransport(networkType: Int, isWifi: Boolean) {
                 var detailsOk = false
                 var sawAnyBucketForTransport = false
-                var sawTethering = false
+                var detailsSawTethering = false
+                val detailsStage = mutableMapOf<Long, MutableMap<Int, LongArray>>()
                 try {
                     var stats: NetworkStats? = null
                     try {
                         stats = nsm.queryDetails(networkType, null, startMs, endMs)
                         val bucket = NetworkStats.Bucket()
-                        while (stats?.hasNextBucket() == true) {
+                        while (stats.hasNextBucket()) {
                             stats.getNextBucket(bucket)
                             if (bucket.uid == NetworkStats.Bucket.UID_ALL) continue
                             val rx = bucket.rxBytes
@@ -851,25 +945,25 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                             if (rx <= 0L && tx <= 0L) continue
                             sawAnyBucketForTransport = true
                             if (bucket.uid == NetworkStats.Bucket.UID_TETHERING) {
-                                sawTethering = true
+                                detailsSawTethering = true
                             }
-                            // Split over UNCLAMPED OS bucket span first (capping only open future edge at nowMs)
-                            // so midnight-overlapping 2-hour buckets don't dump yesterday's bytes into today.
                             val rawStart = if (bucket.startTimeStamp > 0L) bucket.startTimeStamp else startMs
                             val rawEnd = if (bucket.endTimeStamp > rawStart) {
                                 minOf(bucket.endTimeStamp, maxOf(rawStart + 1L, nowMs))
                             } else {
                                 maxOf(rawStart + 1L, minOf(endMs, nowMs))
                             }
-                            val slices = splitNetworkBucketAcrossHours(rawStart, rawEnd, rx, tx)
-                            for (slice in slices) {
-                                val h = slice.hourStartEpoch
+                            for (slice in splitNetworkBucketAcrossHours(rawStart, rawEnd, rx, tx)) {
+                                val hourStart = slice.hourStartEpoch
                                 if (targetHours.isNotEmpty()) {
-                                    if (h !in targetHours) continue
-                                } else if (h !in windowHourSet) {
+                                    if (hourStart !in targetHours) continue
+                                } else if (hourStart !in windowHourSet) {
                                     continue
                                 }
-                                record(h, bucket.uid, isWifi, slice.rxBytes, slice.txBytes)
+                                stageUid(
+                                    detailsStage, hourStart, bucket.uid, isWifi,
+                                    slice.rxBytes, slice.txBytes
+                                )
                             }
                         }
                         detailsOk = true
@@ -880,26 +974,38 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                     detailsOk = false
                 }
 
-                val uidCoverage = if (isWifi) wifiUidCoverage else mobileUidCoverage
-                if (detailsOk && sawAnyBucketForTransport) {
-                    // A successful non-empty queryDetails() covers the requested whole interval,
-                    // including hours with zero traffic. This permits stale UID rows to be cleared safely.
-                    uidCoverage.addAll(candidateHours)
-                }
-
-                val fallbackHours = candidateHours
-
-                // Fallback for OEMs that restrict queryDetails() OR return an empty result.
-                if ((!detailsOk || !sawAnyBucketForTransport) && fallbackHours.isNotEmpty()) {
+                var sawTethering = false
+                if (shouldCommitUidSnapshot(detailsOk, sawAnyBucketForTransport)) {
+                    // Commit only after the entire queryDetails iterator completed successfully.
+                    commitUidStage(detailsStage, isWifi)
+                    sawTethering = detailsSawTethering
+                    val completedHours = if (targetHours.isNotEmpty()) targetHours else windowHourSet
+                    completedHours.forEach { markUidQueryComplete(it, isWifi) }
+                } else {
+                    // If queryDetails failed part-way through, discard its staged rows. Then query
+                    // each hour and commit only that hour's summary after its iterator completes.
+                    val fallbackHours = if (targetHours.isNotEmpty()) {
+                        targetHours
+                    } else {
+                        windowHourSet.take(72).toSet()
+                    }
                     for (hourStart in fallbackHours) {
                         val hourEnd = hourStart + ScreenTimeReconciler.hourLengthMs(hourStart)
+                        // Keep fallback reads inside the exact requested range. This matters
+                        // for the first partial hour (install/start boundary) and current hour.
+                        val queryStart = maxOf(hourStart, startMs)
+                        val queryEnd = minOf(hourEnd, endMs, nowMs)
+                        if (queryEnd <= queryStart) continue
+
+                        val hourStage = mutableMapOf<Long, MutableMap<Int, LongArray>>()
+                        var hourReadCompleted = false
+                        var hourSawTethering = false
                         try {
                             var stats: NetworkStats? = null
                             try {
-                                stats = nsm.querySummary(networkType, null, hourStart, hourEnd)
-                                if (stats != null) uidCoverage.add(hourStart)
+                                stats = nsm.querySummary(networkType, null, queryStart, queryEnd)
                                 val bucket = NetworkStats.Bucket()
-                                while (stats?.hasNextBucket() == true) {
+                                while (stats.hasNextBucket()) {
                                     stats.getNextBucket(bucket)
                                     if (bucket.uid == NetworkStats.Bucket.UID_ALL) continue
                                     val (rx, tx) = clipBucketBytes(
@@ -907,34 +1013,41 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                                         bucketEnd = bucket.endTimeStamp,
                                         rxBytes = bucket.rxBytes,
                                         txBytes = bucket.txBytes,
-                                        windowStart = hourStart,
-                                        windowEnd = hourEnd,
+                                        windowStart = queryStart,
+                                        windowEnd = queryEnd,
                                         nowMs = nowMs
                                     )
                                     if (rx <= 0L && tx <= 0L) continue
                                     if (bucket.uid == NetworkStats.Bucket.UID_TETHERING) {
-                                        sawTethering = true
+                                        hourSawTethering = true
                                     }
-                                    record(hourStart, bucket.uid, isWifi, rx, tx)
+                                    stageUid(hourStage, hourStart, bucket.uid, isWifi, rx, tx)
                                 }
+                                hourReadCompleted = true
                             } finally {
                                 runCatching { stats?.close() }
                             }
                         } catch (_: Exception) {
+                            hourReadCompleted = false
+                        }
+                        if (hourReadCompleted) {
+                            commitUidStage(hourStage, isWifi)
+                            markUidQueryComplete(hourStart, isWifi)
+                            if (hourSawTethering) sawTethering = true
                         }
                     }
                 }
 
-                // Explicit UID_TETHERING fallback if omitted from queryDetails()/querySummary()
+                // Candidate fallback is collected separately and merged into UID attribution
+                // only after its query completes. It never raises a successful device-wide total.
+                val tetherCandidates = mutableMapOf<Long, LongArray>()
                 if (!sawTethering) {
+                    var tetherReadCompleted = false
                     try {
                         var tetherStats: NetworkStats? = null
                         try {
                             tetherStats = nsm.queryDetailsForUid(
-                                networkType,
-                                null,
-                                startMs,
-                                endMs,
+                                networkType, null, startMs, endMs,
                                 NetworkStats.Bucket.UID_TETHERING
                             )
                             val bucket = NetworkStats.Bucket()
@@ -949,50 +1062,99 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                                 } else {
                                     maxOf(rawStart + 1L, minOf(endMs, nowMs))
                                 }
-                                val slices = splitNetworkBucketAcrossHours(rawStart, rawEnd, rx, tx)
-                                for (slice in slices) {
-                                    val h = slice.hourStartEpoch
+                                for (slice in splitNetworkBucketAcrossHours(rawStart, rawEnd, rx, tx)) {
+                                    val hourStart = slice.hourStartEpoch
                                     if (targetHours.isNotEmpty()) {
-                                        if (h !in targetHours) continue
-                                    } else if (h !in windowHourSet) {
+                                        if (hourStart !in targetHours) continue
+                                    } else if (hourStart !in windowHourSet) {
                                         continue
                                     }
-                                    record(h, NetworkStats.Bucket.UID_TETHERING, isWifi, slice.rxBytes, slice.txBytes)
+                                    val candidate = tetherCandidates.getOrPut(hourStart) { LongArray(2) }
+                                    candidate[0] += slice.rxBytes
+                                    candidate[1] += slice.txBytes
                                 }
                             }
+                            tetherReadCompleted = true
                         } finally {
                             runCatching { tetherStats?.close() }
                         }
                     } catch (_: Exception) {
+                        tetherReadCompleted = false
                     }
+                    if (!tetherReadCompleted) tetherCandidates.clear()
                 }
 
-                // Query a direct whole-device snapshot per hour. When present it is authoritative;
-                // UID sums remain a separate attribution fallback and never raise this total.
-                val checkHours = candidateHours
+                val checkHours = if (targetHours.isNotEmpty()) targetHours else {
+                    (devByHour.keys + tetherCandidates.keys).toSet()
+                }
                 for (hourStart in checkHours) {
                     val hourEnd = hourStart + ScreenTimeReconciler.hourLengthMs(hourStart)
-                    val devBucket = runCatching {
-                        nsm.querySummaryForDevice(networkType, null, hourStart, hourEnd)
-                    }.getOrNull() ?: continue
-                    val (devRx, devTx) = clipBucketBytes(
-                        bucketStart = devBucket.startTimeStamp,
-                        bucketEnd = devBucket.endTimeStamp,
-                        rxBytes = devBucket.rxBytes,
-                        txBytes = devBucket.txBytes,
-                        windowStart = hourStart,
-                        windowEnd = hourEnd,
-                        nowMs = nowMs
-                    )
-                    val d = devByHour.getOrPut(hourStart) { LongArray(12) }
-                    if (isWifi) {
-                        d[6] = devRx.coerceAtLeast(0L)
-                        d[7] = devTx.coerceAtLeast(0L)
-                        d[10] = 1L
-                    } else {
-                        d[8] = devRx.coerceAtLeast(0L)
-                        d[9] = devTx.coerceAtLeast(0L)
-                        d[11] = 1L
+                    val queryStart = maxOf(hourStart, startMs)
+                    val queryEnd = minOf(hourEnd, endMs, nowMs)
+                    val device = devByHour.getOrPut(hourStart) { LongArray(8) }
+                    if (queryEnd <= queryStart) continue
+                    val deviceBucket = runCatching {
+                        nsm.querySummaryForDevice(networkType, null, queryStart, queryEnd)
+                    }.getOrNull()
+                    val candidate = tetherCandidates[hourStart]
+
+                    if (deviceBucket != null) {
+                        val (deviceRx, deviceTx) = clipBucketBytes(
+                            bucketStart = deviceBucket.startTimeStamp,
+                            bucketEnd = deviceBucket.endTimeStamp,
+                            rxBytes = deviceBucket.rxBytes,
+                            txBytes = deviceBucket.txBytes,
+                            windowStart = queryStart,
+                            windowEnd = queryEnd,
+                            nowMs = nowMs
+                        )
+                        if (isWifi) {
+                            device[0] = resolveAuthoritativeDeviceBytes(device[0], deviceRx)
+                            device[1] = resolveAuthoritativeDeviceBytes(device[1], deviceTx)
+                            device[4] = 1L
+                            device[6] = 1L
+                        } else {
+                            device[2] = resolveAuthoritativeDeviceBytes(device[2], deviceRx)
+                            device[3] = resolveAuthoritativeDeviceBytes(device[3], deviceTx)
+                            device[5] = 1L
+                            device[7] = 1L
+                        }
+
+                        if (candidate != null) {
+                            // Keep the full OS special-UID value in the attribution map. The
+                            // device-wide total above stays authoritative and is not incremented.
+                            val tether = uidByHour.getOrPut(hourStart) { mutableMapOf() }
+                                .getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(6) }
+                            if (isWifi) {
+                                tether[0] += candidate[0]
+                                tether[1] += candidate[1]
+                                tether[4] = 1L
+                            } else {
+                                tether[2] += candidate[0]
+                                tether[3] += candidate[1]
+                                tether[5] = 1L
+                            }
+                        }
+                    } else if (candidate != null) {
+                        // Without a device-wide result, keep the complete per-UID fallback so
+                        // this OEM path remains as complete as the available OS data permits.
+                        val tether = uidByHour.getOrPut(hourStart) { mutableMapOf() }
+                            .getOrPut(NetworkStats.Bucket.UID_TETHERING) { LongArray(6) }
+                        if (isWifi) {
+                            tether[0] += candidate[0]
+                            tether[1] += candidate[1]
+                            device[0] += candidate[0]
+                            device[1] += candidate[1]
+                            tether[4] = 1L
+                            device[4] = 1L
+                        } else {
+                            tether[2] += candidate[0]
+                            tether[3] += candidate[1]
+                            device[2] += candidate[0]
+                            device[3] += candidate[1]
+                            tether[5] = 1L
+                            device[5] = 1L
+                        }
                     }
                 }
             }
@@ -1000,7 +1162,9 @@ class NetworkAndUsageStatsReader(private val context: Context) {
             ingestTransport(ConnectivityManager.TYPE_WIFI, isWifi = true)
             ingestTransport(ConnectivityManager.TYPE_MOBILE, isWifi = false)
 
-            devByHour.mapValues { (hourStart, d) ->
+            if (devByHour.isEmpty()) return@withContext emptyMap()
+
+            devByHour.mapValues { (hourStart, device) ->
                 val rawUids = uidByHour[hourStart].orEmpty()
                 val byUid = mutableMapOf<Int, OsNetworkHourBytes>()
                 val byPkg = mutableMapOf<String, OsNetworkHourBytes>()
@@ -1013,41 +1177,22 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                     )
                     byUid[uid] = bytes
                     val pkgs = uidPackagesCache.getOrPut(uid) { getPackageNamesForUid(uid) }
-                    // Assign shared-UID bytes ONLY to the primary package key to prevent multiplying bytes
-                    // when callers sum across byPackage entries; byUid still retains full UID precision.
+                    // Shared UID traffic belongs to one primary package only.
                     val primaryKey = resolveUidPackageKey(uid, pkgs)
-                    if (primaryKey != null) {
-                        byPkg[primaryKey] = bytes
-                    }
+                    if (primaryKey != null) byPkg[primaryKey] = bytes
                 }
-                val wifiUidCovered = hourStart in wifiUidCoverage
-                val mobileUidCovered = hourStart in mobileUidCoverage
+                val uidCompleteness = uidCompleteByHour[hourStart]
                 OsNetworkHourSnapshot(
-                    // Prefer a direct whole-device bucket whenever available. UID totals are only a fallback.
-                    deviceWifiRxBytes = when {
-                        d[10] > 0L -> d[6]
-                        wifiUidCovered -> d[0]
-                        else -> null
-                    },
-                    deviceWifiTxBytes = when {
-                        d[10] > 0L -> d[7]
-                        wifiUidCovered -> d[1]
-                        else -> null
-                    },
-                    deviceMobileRxBytes = when {
-                        d[11] > 0L -> d[8]
-                        mobileUidCovered -> d[2]
-                        else -> null
-                    },
-                    deviceMobileTxBytes = when {
-                        d[11] > 0L -> d[9]
-                        mobileUidCovered -> d[3]
-                        else -> null
-                    },
+                    deviceWifiRxBytes = if (device[4] > 0L) device[0] else null,
+                    deviceWifiTxBytes = if (device[4] > 0L) device[1] else null,
+                    deviceMobileRxBytes = if (device[5] > 0L) device[2] else null,
+                    deviceMobileTxBytes = if (device[5] > 0L) device[3] else null,
                     byUid = byUid,
                     byPackage = byPkg,
-                    wifiUidStatsAvailable = wifiUidCovered,
-                    mobileUidStatsAvailable = mobileUidCovered
+                    hasAuthoritativeDeviceWifiTotals = device[6] > 0L,
+                    hasAuthoritativeDeviceMobileTotals = device[7] > 0L,
+                    hasCompleteWifiUidAttribution = uidCompleteness?.getOrNull(0) == true,
+                    hasCompleteMobileUidAttribution = uidCompleteness?.getOrNull(1) == true
                 )
             }
         } catch (_: Exception) {
@@ -1108,7 +1253,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                 windowStartMs = sinceMs,
                 windowEndMs = untilMs,
                 sdkInt = Build.VERSION.SDK_INT,
-                minDurationMs = 500L,
+                minDurationMs = 100L,
                 confirmedOpenPackageAtEnd = confirmedOpenPackageAtEnd,
                 isScreenOnAtEnd = isScreenOnAtEnd,
                 shouldIgnoreAppEvent = { pkg, cls ->

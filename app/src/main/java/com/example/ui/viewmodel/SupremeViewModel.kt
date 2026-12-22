@@ -507,6 +507,10 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
         .flatMapLatest { container.effectiveUsageRepository.observeDailyAggregatesInRange(todayDate, todayDate).map { it.firstOrNull() } }
         .gateDbByAutoRefresh(null)
 
+    val todayMeasuredAggregate: StateFlow<DailyAggregateEntity?> = _refreshTick
+        .flatMapLatest { db.usageDao().observeDailyAggregatesInRange(todayDate, todayDate).map { it.firstOrNull() } }
+        .gateDbByAutoRefresh(null)
+
     val last30DaysAggregates: StateFlow<List<DailyAggregateEntity>> = _refreshTick
         .flatMapLatest {
             val range = TimeAndFormatUtils.resolveDateRange(DateRangePreset.LAST_30_DAYS)
@@ -2904,6 +2908,14 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                 restoreSettings = restoreSettings
             )
                 .onSuccess { report ->
+                    // Sync unsealed recovered gaps (H = (H_old ∪ R) \ M) and derived estimates
+                    // against the merged backup + current app data. Sealed hours are never modified.
+                    runCatching {
+                        container.screenTimeRecoveryEngine.runRecovery(reason = "restore")
+                    }
+                    runCatching {
+                        container.estimationCoordinator.recalculateNow(reason = "restore", forceFull = true)
+                    }
                     bus.readOnlyRefreshHandler?.let { handler -> runCatching { handler.invoke() } }
                     pullLatestBusIntoUi()
                     weeklyAnalytics.invalidateCache()
@@ -2947,11 +2959,13 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                         HistoryDeleteCategory.APP_USAGE -> {
                             db.usageDao().deleteAppUsageInRange(loDate, hiDate)
                             db.usageDao().deleteRawForegroundInRange(loDate, hiDate)
+                            db.recoveredScreenDao().clearAppCoverageInDateRange(loDate, hiDate)
                         }
                         HistoryDeleteCategory.SCREEN_TIME -> {
                             db.usageDao().deleteScreenTimeDeviceHourlyInRange(loDate, hiDate)
                             db.usageDao().deleteDailyAggregatesInRange(loDate, hiDate)
                             db.usageDao().deleteRawScreenInRange(loDate, hiDate)
+                            db.recoveredScreenDao().clearDeviceCoverageInDateRange(loDate, hiDate)
                         }
                         HistoryDeleteCategory.BATTERY -> {
                             db.batteryDao().deleteCheckpointsCompleteInRange(loDate, hiDate, startMs, endMs)
@@ -3013,9 +3027,34 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                 container.trueBatteryCollector.resetInMemoryTrackingAfterDelete()
             }
 
-            val todayStr = TimeAndFormatUtils.todayLocalDate()
-            if (loDate <= todayStr && todayStr <= hiDate) {
-                bus.readOnlyRefreshHandler?.let { handler -> runCatching { handler.invoke() } }
+            val nowDeleteMs = System.currentTimeMillis()
+            val todayStr = TimeAndFormatUtils.todayLocalDate(nowDeleteMs)
+            val coversToday = loDate <= todayStr && todayStr <= hiDate
+            val isCompleteDelete = category == HistoryDeleteCategory.COMPLETE
+            if (isCompleteDelete || coversToday) {
+                val handler = bus.historyResetHandler
+                if (handler != null) {
+                    runCatching { handler.invoke(category.name, loDate, hiDate, nowDeleteMs) }
+                } else {
+                    val resetScreen = isCompleteDelete || category == HistoryDeleteCategory.SCREEN_TIME
+                    val resetApp = isCompleteDelete || category == HistoryDeleteCategory.APP_USAGE
+                    val resetBat = isCompleteDelete || category == HistoryDeleteCategory.BATTERY
+                    if (resetScreen || resetApp) {
+                        runCatching {
+                            settingsStore.updateOpenTrackingCheckpoints(0L, 0L, null, 0L, 0L)
+                            settingsStore.updateLastUsageEventsReconcileMs(nowDeleteMs)
+                        }
+                    }
+                    bus.resetLiveCountersForDelete(
+                        todayDate = todayStr,
+                        resetScreenTime = resetScreen,
+                        resetAppUsage = resetApp,
+                        resetBattery = resetBat
+                    )
+                }
+                if (coversToday) {
+                    bus.readOnlyRefreshHandler?.let { refresh -> runCatching { refresh.invoke() } }
+                }
                 pullLatestBusIntoUi()
             }
             loadStorageStats()

@@ -10,8 +10,6 @@ import com.example.data.db.EstimatedTrueBatteryDeviceEntity
 import com.example.data.db.HourlyAppAggregateEntity
 import com.example.data.db.HourlyDeviceAggregateEntity
 import com.example.data.db.MeasurementQuality
-import com.example.data.db.DailyAggregateEntity
-import com.example.data.db.NetworkTotalsSource
 import com.example.data.db.MeasuredCoverageHourEntity
 import com.example.data.db.RawForegroundSessionEntity
 import com.example.data.db.RawScreenSessionEntity
@@ -71,6 +69,7 @@ class PipelineSyncAndIntegrityTest {
             .allowMainThreadQueries()
             .build()
         settingsStore = SettingsStore(context)
+        kotlinx.coroutines.runBlocking { settingsStore.resetForTesting() }
         aggregationEngine = AggregationAndCleanupEngine(db, settingsStore)
     }
 
@@ -84,184 +83,6 @@ class PipelineSyncAndIntegrityTest {
         cal.set(year, month - 1, day, hour, 0, 0)
         cal.set(Calendar.MILLISECOND, 0)
         return cal.timeInMillis
-    }
-
-    @Test
-    fun deviceNetworkSummaryIsAuthoritativeAndUidTotalsAreFallbackOnly() {
-        // An inflated UID sum must never override Android's whole-device summary.
-        assertEquals(
-            200_800_000L,
-            NetworkAndUsageStatsReader.selectDeviceOrUidTotal(
-                deviceSummaryBytes = 200_800_000L,
-                uidSummaryBytes = 300_200_000L,
-                explicitTetherFallbackBytes = 55_600_000L
-            )
-        )
-        // When the device summary API is unavailable, use UID sum plus only the missing tether UID.
-        assertEquals(
-            255L,
-            NetworkAndUsageStatsReader.selectDeviceOrUidTotal(
-                deviceSummaryBytes = null,
-                uidSummaryBytes = 200L,
-                explicitTetherFallbackBytes = 55L
-            )
-        )
-        // A valid zero device summary is still authoritative; it is not replaced by a non-zero UID sum.
-        assertEquals(
-            0L,
-            NetworkAndUsageStatsReader.selectDeviceOrUidTotal(
-                deviceSummaryBytes = 0L,
-                uidSummaryBytes = 300L,
-                explicitTetherFallbackBytes = 50L
-            )
-        )
-    }
-
-    @Test
-    fun dailyTransportPolicyNeverDowngradesDeviceSnapshotToUidFallback() {
-        assertEquals(
-            200L to NetworkTotalsSource.OS_DEVICE_SUMMARY,
-            NetworkTotalsSource.resolveDailyTransportSnapshot(
-                freshBytes = 300L,
-                deviceSummaryAvailable = false,
-                previousBytes = 200L,
-                previousSource = NetworkTotalsSource.OS_DEVICE_SUMMARY
-            )
-        )
-        assertEquals(
-            240L to NetworkTotalsSource.OS_UID_FALLBACK,
-            NetworkTotalsSource.resolveDailyTransportSnapshot(
-                freshBytes = 240L,
-                deviceSummaryAvailable = false,
-                previousBytes = 200L,
-                previousSource = NetworkTotalsSource.OS_UID_FALLBACK
-            )
-        )
-        assertEquals(
-            220L to NetworkTotalsSource.OS_DEVICE_SUMMARY,
-            NetworkTotalsSource.resolveDailyTransportSnapshot(
-                freshBytes = 220L,
-                deviceSummaryAvailable = true,
-                previousBytes = 200L,
-                previousSource = NetworkTotalsSource.OS_DEVICE_SUMMARY
-            )
-        )
-        assertEquals(
-            NetworkTotalsSource.OS_MIXED_SUMMARY,
-            NetworkTotalsSource.combineDirectionSources(
-                NetworkTotalsSource.OS_DEVICE_SUMMARY,
-                NetworkTotalsSource.OS_UID_FALLBACK
-            )
-        )
-    }
-
-    @Test
-    fun dailyRebuildPreservesAuthoritativeOsNetworkWindowInsteadOfHourlySum() = runTest {
-        val date = "2026-12-18"
-        val hour = localHourEpoch(2026, 12, 18, 10)
-        val daily = DailyAggregateEntity(
-            localDate = date, year = 2026, month = 12, dayOfMonth = 18,
-            screenOnMs = 0L, screenOffMs = 0L, combinedAppForegroundMs = 0L,
-            appsUsedCount = 0, totalSessions = 0, wholeDeviceDischargeMah = null,
-            appAttributedMah = null, screenOffDischargeMah = null, unallocatedMah = null,
-            totalEnergyJ = null, chargingSessionsCount = 0,
-            wifiRxBytes = 200_800_000L, wifiTxBytes = 0L,
-            mobileRxBytes = 71_900_000L, mobileTxBytes = 0L,
-            usbConnectionsCount = 0,
-            networkTotalsSource = NetworkTotalsSource.OS_DEVICE_SUMMARY,
-            networkTotalsUpdatedAtMs = 1_797_000_000_000L,
-            wifiNetworkTotalsSource = NetworkTotalsSource.OS_DEVICE_SUMMARY,
-            mobileNetworkTotalsSource = NetworkTotalsSource.OS_DEVICE_SUMMARY
-        )
-        db.usageDao().upsertDailyAggregate(daily)
-        db.usageDao().upsertHourlyDeviceAggregate(
-            HourlyDeviceAggregateEntity(
-                hourStartEpoch = hour, localDate = date, year = 2026, month = 12,
-                dayOfMonth = 18, hourOfDay = 10, screenOnMs = 0L, screenOffMs = 0L,
-                wholeDeviceDischargeMah = null, screenOnDischargeMah = null,
-                screenOffDischargeMah = null, appAttributedMah = null, unallocatedMah = null,
-                reconciliationAdjustmentMah = null, totalEnergyJ = null, screenOffEnergyJ = null,
-                wifiRxBytes = 300_200_000L, wifiTxBytes = 0L,
-                mobileRxBytes = 84_300_000L, mobileTxBytes = 0L,
-                quality = MeasurementQuality.MEASURED
-            )
-        )
-
-        aggregationEngine.rebuildDailyAggregateForDate(date)
-        val rebuilt = db.usageDao().getDailyAggregateForDateSync(date)
-        assertNotNull(rebuilt)
-        assertEquals(200_800_000L, rebuilt!!.wifiRxBytes!!.toLong())
-        assertEquals(71_900_000L, rebuilt.mobileRxBytes!!.toLong())
-        assertEquals(NetworkTotalsSource.OS_DEVICE_SUMMARY, rebuilt.networkTotalsSource)
-        assertEquals(daily.networkTotalsUpdatedAtMs, rebuilt.networkTotalsUpdatedAtMs)
-    }
-
-    @Test
-    fun dailyRebuildPreservesWifiDeviceSnapshotButRebuildsMobileHourlyFallback() = runTest {
-        val date = "2026-12-18"
-        val hour = localHourEpoch(2026, 12, 18, 10)
-        db.usageDao().upsertDailyAggregate(
-            DailyAggregateEntity(
-                localDate = date, year = 2026, month = 12, dayOfMonth = 18,
-                screenOnMs = 0L, screenOffMs = 0L, combinedAppForegroundMs = 0L,
-                appsUsedCount = 0, totalSessions = 0, wholeDeviceDischargeMah = null,
-                appAttributedMah = null, screenOffDischargeMah = null, unallocatedMah = null,
-                totalEnergyJ = null, chargingSessionsCount = 0,
-                wifiRxBytes = 200L, wifiTxBytes = 20L,
-                mobileRxBytes = null, mobileTxBytes = null,
-                usbConnectionsCount = 0,
-                networkTotalsSource = NetworkTotalsSource.OS_MIXED_SUMMARY,
-                wifiNetworkTotalsSource = NetworkTotalsSource.OS_DEVICE_SUMMARY,
-                mobileNetworkTotalsSource = NetworkTotalsSource.HOURLY_ROLLUP
-            )
-        )
-        db.usageDao().upsertHourlyDeviceAggregate(
-            HourlyDeviceAggregateEntity(
-                hourStartEpoch = hour, localDate = date, year = 2026, month = 12,
-                dayOfMonth = 18, hourOfDay = 10, screenOnMs = 0L, screenOffMs = 0L,
-                wholeDeviceDischargeMah = null, screenOnDischargeMah = null,
-                screenOffDischargeMah = null, appAttributedMah = null, unallocatedMah = null,
-                reconciliationAdjustmentMah = null, totalEnergyJ = null, screenOffEnergyJ = null,
-                wifiRxBytes = 999L, wifiTxBytes = 999L,
-                mobileRxBytes = 70L, mobileTxBytes = 7L,
-                quality = MeasurementQuality.MEASURED
-            )
-        )
-
-        aggregationEngine.rebuildDailyAggregateForDate(date)
-        val rebuilt = db.usageDao().getDailyAggregateForDateSync(date)!!
-        assertEquals(200L, rebuilt.wifiRxBytes!!.toLong())
-        assertEquals(20L, rebuilt.wifiTxBytes!!.toLong())
-        assertEquals(70L, rebuilt.mobileRxBytes!!.toLong())
-        assertEquals(7L, rebuilt.mobileTxBytes!!.toLong())
-        assertEquals(NetworkTotalsSource.OS_DEVICE_SUMMARY, rebuilt.wifiNetworkTotalsSource)
-        assertEquals(NetworkTotalsSource.HOURLY_ROLLUP, rebuilt.mobileNetworkTotalsSource)
-        assertEquals(NetworkTotalsSource.OS_MIXED_SUMMARY, rebuilt.networkTotalsSource)
-    }
-
-    @Test
-    fun dailyRebuildDoesNotDeleteOsNetworkOnlyDate() = runTest {
-        val date = "2026-12-18"
-        db.usageDao().upsertDailyAggregate(
-            DailyAggregateEntity(
-                localDate = date, year = 2026, month = 12, dayOfMonth = 18,
-                screenOnMs = 0L, screenOffMs = 0L, combinedAppForegroundMs = 0L,
-                appsUsedCount = 0, totalSessions = 0, wholeDeviceDischargeMah = null,
-                appAttributedMah = null, screenOffDischargeMah = null, unallocatedMah = null,
-                totalEnergyJ = null, chargingSessionsCount = 0,
-                wifiRxBytes = 123L, wifiTxBytes = 45L, mobileRxBytes = 67L, mobileTxBytes = 89L,
-                usbConnectionsCount = 0,
-                networkTotalsSource = NetworkTotalsSource.OS_UID_FALLBACK,
-                networkTotalsUpdatedAtMs = 1_797_000_000_000L,
-                wifiNetworkTotalsSource = NetworkTotalsSource.OS_UID_FALLBACK,
-                mobileNetworkTotalsSource = NetworkTotalsSource.OS_UID_FALLBACK
-            )
-        )
-        aggregationEngine.rebuildDailyAggregateForDate(date)
-        val preserved = db.usageDao().getDailyAggregateForDateSync(date)
-        assertNotNull(preserved)
-        assertEquals(123L, preserved!!.wifiRxBytes!!.toLong())
-        assertEquals(67L, preserved.mobileRxBytes!!.toLong())
     }
 
     @Test
@@ -489,13 +310,11 @@ class PipelineSyncAndIntegrityTest {
         val staleApp = RecoveredHourlyAppScreenEntity(
             id = 5L, packageName = "com.app.a", hourStartEpoch = h10, localDate = "2026-12-18",
             year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 10,
-            totalForegroundMs = 40 * 60_000L, sessionCount = 2,
-            attributedMah = 12.0, wifiRxBytes = 987L
+            totalForegroundMs = 40 * 60_000L, sessionCount = 2
         )
         val staleDev = RecoveredHourlyDeviceScreenEntity(
             hourStartEpoch = h10, localDate = "2026-12-18", year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 10,
-            screenOnMs = 40 * 60_000L, screenOffMs = 0L, osScreenOnMs = 45 * 60_000L,
-            wholeDeviceDischargeMah = 25.0, wifiRxBytes = 9_876L
+            screenOnMs = 40 * 60_000L, screenOffMs = 0L, osScreenOnMs = 45 * 60_000L
         )
         val mergedAuth = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
             fresh = fresh,
@@ -510,41 +329,9 @@ class PipelineSyncAndIntegrityTest {
         )
         assertEquals(15 * 60_000L, mergedAuth.totalStoredDeviceScreenOnMs)
         assertEquals(15 * 60_000L, mergedAuth.totalStoredAppMs)
-        // Screen-time refreshes must preserve already-estimated/network H sidecar fields.
-        assertEquals(987L, mergedAuth.appRowsToUpsert.single().wifiRxBytes)
-        assertEquals(12.0, mergedAuth.appRowsToUpsert.single().attributedMah!!, 0.0001)
-        assertEquals(9_876L, mergedAuth.deviceRowsToUpsert.single().wifiRxBytes)
-        assertEquals(25.0, mergedAuth.deviceRowsToUpsert.single().wholeDeviceDischargeMah!!, 0.0001)
-
-        // Empty authoritative output: this scan has no fresh rows and must not erase sidecar-only H rows.
-        val emptyFresh = RecoveryComputationOutput(emptyList(), emptyList(), emptySet(), emptySet(), 0L, 0L)
-
-        // Network-only H rows have zero foreground/screen time, but must survive later screen-only scans.
-        val networkOnlyApp = RecoveredHourlyAppScreenEntity(
-            id = 77L, packageName = "com.network.only", hourStartEpoch = h10,
-            localDate = "2026-12-18", year = 2026, month = 12, dayOfMonth = 18,
-            hourOfDay = 10, totalForegroundMs = 0L, sessionCount = 0, wifiRxBytes = 1234L
-        )
-        val networkOnlyDevice = RecoveredHourlyDeviceScreenEntity(
-            hourStartEpoch = h10, localDate = "2026-12-18", year = 2026, month = 12,
-            dayOfMonth = 18, hourOfDay = 10, screenOnMs = 0L, screenOffMs = 0L,
-            wifiRxBytes = 4321L
-        )
-        val mergedNetworkOnly = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
-            fresh = emptyFresh,
-            existingApps = listOf(networkOnlyApp),
-            existingDevices = listOf(networkOnlyDevice),
-            measuredAppHours = emptyMap(),
-            measuredDeviceScreenOnHours = emptyMap(),
-            measuredDeviceScreenOffHours = emptyMap(),
-            sawDeviceScreenEvents = true,
-            nowMs = h10 + 10 * oneHourMs,
-            authoritativeFreshHours = emptySet()
-        )
-        assertTrue(77L !in mergedNetworkOnly.appIdsToDelete)
-        assertTrue(h10 !in mergedNetworkOnly.deviceHoursToDelete)
 
         // Expired hour NOT in authoritativeFreshHours preserves existing history when fresh is empty
+        val emptyFresh = RecoveryComputationOutput(emptyList(), emptyList(), emptySet(), emptySet(), 0L, 0L)
         val mergedExpired = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
             fresh = emptyFresh,
             existingApps = listOf(staleApp),
@@ -558,64 +345,6 @@ class PipelineSyncAndIntegrityTest {
         )
         assertEquals(40 * 60_000L, mergedExpired.totalStoredDeviceScreenOnMs)
         assertEquals(40 * 60_000L, mergedExpired.totalStoredAppMs)
-    }
-
-    @Test
-    fun recoveryMerge_appendsNewNonOverlappingIntervalsWithoutDoubleCounting() {
-        val h = localHourEpoch(2026, 12, 18, 10)
-        val first = TimeSpan(h, h + 25 * 60_000L)
-        val later = TimeSpan(h + 30 * 60_000L, h + 35 * 60_000L)
-        val existingApp = RecoveredHourlyAppScreenEntity(
-            id = 1L, packageName = "com.app.a", hourStartEpoch = h, localDate = "2026-12-18",
-            year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 10,
-            totalForegroundMs = 25 * 60_000L, sessionCount = 1,
-            foregroundIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(h, listOf(first))
-        )
-        val existingDevice = RecoveredHourlyDeviceScreenEntity(
-            hourStartEpoch = h, localDate = "2026-12-18", year = 2026, month = 12,
-            dayOfMonth = 18, hourOfDay = 10, screenOnMs = 25 * 60_000L, screenOffMs = 0L,
-            osScreenOnMs = 25 * 60_000L,
-            screenOnIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(h, listOf(first)),
-            screenOffIntervalsCompact = ""
-        )
-        val freshApp = RecoveredHourlyAppScreenEntity(
-            packageName = "com.app.a", hourStartEpoch = h, localDate = "2026-12-18",
-            year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 10,
-            totalForegroundMs = 5 * 60_000L, sessionCount = 1,
-            foregroundIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(h, listOf(later))
-        )
-        val freshDevice = RecoveredHourlyDeviceScreenEntity(
-            hourStartEpoch = h, localDate = "2026-12-18", year = 2026, month = 12,
-            dayOfMonth = 18, hourOfDay = 10, screenOnMs = 5 * 60_000L, screenOffMs = 0L,
-            osScreenOnMs = 30 * 60_000L,
-            screenOnIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(h, listOf(later)),
-            screenOffIntervalsCompact = ""
-        )
-        val result = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
-            fresh = RecoveryComputationOutput(
-                hourlyAppRows = listOf(freshApp), hourlyDeviceRows = listOf(freshDevice),
-                touchedHourStarts = setOf(h), touchedDates = setOf("2026-12-18"),
-                totalRecoveredAppMs = 5 * 60_000L, totalRecoveredDeviceScreenOnMs = 5 * 60_000L
-            ),
-            existingApps = listOf(existingApp), existingDevices = listOf(existingDevice),
-            measuredAppHours = emptyMap(), measuredDeviceScreenOnHours = emptyMap(),
-            measuredDeviceScreenOffHours = emptyMap(), sawDeviceScreenEvents = true,
-            nowMs = h + oneHourMs, authoritativeFreshHours = emptySet()
-        )
-
-        val app = result.appRowsToUpsert.single()
-        val device = result.deviceRowsToUpsert.single()
-        assertEquals(30 * 60_000L, app.totalForegroundMs)
-        assertEquals(2, app.sessionCount)
-        assertEquals(30 * 60_000L, device.screenOnMs)
-        assertEquals(
-            "0-1500000,1800000-2100000",
-            app.foregroundIntervalsCompact
-        )
-        assertEquals(
-            "0-1500000,1800000-2100000",
-            device.screenOnIntervalsCompact
-        )
     }
 
     @Test
@@ -723,59 +452,6 @@ class PipelineSyncAndIntegrityTest {
         val impliedV = devRow.totalEnergyJ!! / (devRow.wholeDeviceDischargeMah!! * 3.6)
         assertTrue("Expected implied voltage in [3.0, 4.45], got $impliedV", impliedV in 3.0..4.45)
 
-        // A measured RX counter must not block recovery of the missing TX counter.
-        // This applies independently to app-level and device-level hourly records.
-        val directionalResult = EstimationEngine.estimateRecoveredHours(
-            profileSet = profiles,
-            recoveredApps = listOf(
-                RecoveredHourlyAppScreenEntity(
-                    packageName = "com.directional", hourStartEpoch = hGap,
-                    localDate = "2026-12-18", year = 2026, month = 12,
-                    dayOfMonth = 18, hourOfDay = 10,
-                    totalForegroundMs = 20 * 60_000L, sessionCount = 1
-                )
-            ),
-            recoveredDevices = listOf(
-                RecoveredHourlyDeviceScreenEntity(
-                    hourStartEpoch = hGap, localDate = "2026-12-18",
-                    year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 10,
-                    screenOnMs = 20 * 60_000L, screenOffMs = 0L
-                )
-            ),
-            osNetworkByAppHour = mapOf(
-                ("com.directional" to hGap) to OsNetworkHourBytes(
-                    wifiRxBytes = 900L, wifiTxBytes = 500L,
-                    mobileRxBytes = 300L, mobileTxBytes = 100L
-                )
-            ),
-            osNetworkByHour = mapOf(
-                hGap to OsNetworkHourSnapshot(
-                    deviceWifiRxBytes = 9_000L,
-                    deviceWifiTxBytes = 5_000L,
-                    deviceMobileRxBytes = 3_000L,
-                    deviceMobileTxBytes = 1_000L
-                )
-            ),
-            measuredWifiRxHours = setOf(hGap),
-            measuredAppNetworkByHour = mapOf(
-                ("com.directional" to hGap) to OsNetworkHourBytes(
-                    wifiRxBytes = 111L, wifiTxBytes = null,
-                    mobileRxBytes = null, mobileTxBytes = null
-                )
-            ),
-            nowMs = base + 10 * 24 * oneHourMs
-        )
-        val directionalApp = directionalResult.appRows.single()
-        val directionalDevice = directionalResult.deviceRows.single()
-        assertNull(directionalApp.wifiRxBytes)
-        assertEquals(500L, directionalApp.wifiTxBytes)
-        assertEquals(300L, directionalApp.mobileRxBytes)
-        assertEquals(100L, directionalApp.mobileTxBytes)
-        assertNull(directionalDevice.wifiRxBytes)
-        assertEquals(5_000L, directionalDevice.wifiTxBytes)
-        assertEquals(3_000L, directionalDevice.mobileRxBytes)
-        assertEquals(1_000L, directionalDevice.mobileTxBytes)
-
         // rebuildEstimatedDaily caps combinedFgMs strictly per hour against device screenOnMs
         val daily = EstimationEngine.rebuildEstimatedDaily(
             appRows = listOf(
@@ -860,7 +536,6 @@ class PipelineSyncAndIntegrityTest {
         )
         val first = coordinator.runRecalculation(reason = "initial", forceFull = false, nowMs = hGap + oneHourMs)
         assertTrue(first.rowsWritten > 0)
-        val firstEstimatedMah = db.estimationDao().getAllEstimatedHourlyAppsSync().single().attributedMah
 
         // Identical inputs -> fingerprint cache skips recomputation
         val skipped = coordinator.runRecalculation(reason = "repeat", forceFull = false, nowMs = hGap + oneHourMs + 1000L)
@@ -884,8 +559,6 @@ class PipelineSyncAndIntegrityTest {
         assertTrue("Expected recomputation after same-count duration change", recomputed.rowsWritten > 0)
         val updatedEst = db.estimationDao().getAllEstimatedHourlyAppsSync().single()
         assertEquals(35 * 60_000L, updatedEst.totalForegroundMs)
-        // Screen time is recovered immediately, but resource estimates refresh only once per day.
-        assertEquals(firstEstimatedMah, updatedEst.attributedMah)
     }
 
     @Test

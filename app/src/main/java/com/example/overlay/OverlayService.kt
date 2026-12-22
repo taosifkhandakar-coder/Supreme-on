@@ -171,10 +171,17 @@ class OverlayService : Service() {
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + com.example.core.AppDispatchers.main)
+    private val ioScope = CoroutineScope(SupervisorJob() + com.example.core.AppDispatchers.io)
     private lateinit var wm: WindowManager
     private lateinit var container: com.example.AppContainer
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var cachedHasUsageAccess: Boolean = false
+    @Volatile private var cachedUsageAccessCheckedAtMs: Long = 0L
+    private var lastRenderedInfoText: String? = null
+    private var lastRenderedInfoDesc: String? = null
+    private var lastRenderedTimerDesc: String? = null
+    private var lastRenderedNetInfoDesc: String? = null
 
     private var timerView: LinearLayout? = null
     private var timerParams: WindowManager.LayoutParams? = null
@@ -281,6 +288,7 @@ class OverlayService : Service() {
 
         startForegroundCompat()
         container.telemetryBus.updateOverlayRuntime { it.copy(serviceRunning = true) }
+        refreshUsageAccessCacheAsync()
 
         // Ensure core monitoring service is active so overlays never duplicate telemetry polling
         if (!container.telemetryBus.health.value.serviceRunning) {
@@ -348,6 +356,9 @@ class OverlayService : Service() {
             renderJob = scope.launch {
                 var ticks = 0
                 while (isActive && isScreenInteractive) {
+                    if (ticks % 5 == 0) {
+                        refreshUsageAccessCacheAsync()
+                    }
                     renderBothIsolated()
                     ticks++
                     if (ticks % 10 == 0) {
@@ -371,7 +382,7 @@ class OverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE_NET_INFO_TOUCH_THROUGH -> {
-                scope.launch {
+                ioScope.launch {
                     container.settingsStore.update { cur ->
                         cur.copy(
                             netInfoTouchThrough = false,
@@ -383,7 +394,7 @@ class OverlayService : Service() {
                 }
             }
             ACTION_HIDE_TIMER_AND_INFO -> {
-                scope.launch {
+                ioScope.launch {
                     container.settingsStore.update { cur ->
                         cur.copy(
                             floatingTimerEnabled = false,
@@ -434,17 +445,20 @@ class OverlayService : Service() {
                 netInfoStatus = if (settings.floatingNetInfoEnabled) OverlayStatus.WAITING_FOR_SERVICE else OverlayStatus.OFF
             )
         }
+        OverlayOpacityCoordinator.clearAll()
+        ioScope.cancel()
         scope.cancel()
         super.onDestroy()
     }
 
     private fun updatePermissionOffStates(s: SupremeSettings) {
         val hasOverlay = Settings.canDrawOverlays(this)
+        val hasUsage = getCachedUsageAccess()
         container.telemetryBus.updateOverlayRuntime {
             it.copy(
                 timerStatus = when {
                     !s.floatingTimerEnabled -> OverlayStatus.OFF
-                    !hasOverlay || !PermissionChecker.hasUsageAccess(this) -> OverlayStatus.WAITING_FOR_PERMISSIONS
+                    !hasOverlay || !hasUsage -> OverlayStatus.WAITING_FOR_PERMISSIONS
                     else -> OverlayStatus.WAITING_FOR_SERVICE
                 },
                 infoStatus = when {
@@ -649,7 +663,7 @@ class OverlayService : Service() {
             }
 
             val hasOverlay = Settings.canDrawOverlays(this)
-            val hasUsage = PermissionChecker.hasUsageAccess(this)
+            val hasUsage = getCachedUsageAccess(forceRefreshIfStale = true)
             if (!hasOverlay || !hasUsage) {
                 removeTimerViewSafe()
                 lastTimerStyleKey = ""
@@ -664,7 +678,6 @@ class OverlayService : Service() {
             }
 
             val desiredFlags = buildNetInfoWindowFlags(s.timerTouchThrough)
-            val desiredAlpha = computeNetInfoWindowAlpha(s.timerTouchThrough)
             val safe = safeOverlayBoundsPx()
             val estW = (timerView?.width ?: 0).takeIf { it > 0 } ?: dp(96)
             val estH = (timerView?.height ?: 0).takeIf { it > 0 } ?: dp(56)
@@ -672,6 +685,14 @@ class OverlayService : Service() {
             val maxStartY = (safe.maxY - estH).coerceAtLeast(safe.minY)
             val desiredX = (if (s.timerPosX >= 0) s.timerPosX else safe.minX + dp(12)).coerceIn(safe.minX, maxStartX)
             val desiredY = (if (s.timerPosY >= 0) s.timerPosY else safe.minY + dp(12)).coerceIn(safe.minY, maxStartY)
+            val desiredAlpha = registerOpacityForOverlay(
+                id = OverlayOpacityCoordinator.ID_TIMER,
+                left = desiredX,
+                top = desiredY,
+                widthPx = estW,
+                heightPx = estH,
+                touchThrough = s.timerTouchThrough
+            )
 
             val timerTouchChanged = lastAppliedTimerTouchThrough != null && lastAppliedTimerTouchThrough != s.timerTouchThrough
             if (timerView == null || !timerViewAddedToWm || timerTouchChanged) {
@@ -729,6 +750,34 @@ class OverlayService : Service() {
                     layout.setOnTouchListener(null)
                 } else {
                     attachTimerTouchGesture(layout, lp)
+                }
+                layout.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    if (v === timerView && timerViewAddedToWm && v.width > 0 && v.height > 0) {
+                        val sBounds = safeOverlayBoundsPx()
+                        val maxX = (sBounds.maxX - v.width).coerceAtLeast(sBounds.minX)
+                        val maxY = (sBounds.maxY - v.height).coerceAtLeast(sBounds.minY)
+                        val cx = lp.x.coerceIn(sBounds.minX, maxX)
+                        val cy = lp.y.coerceIn(sBounds.minY, maxY)
+                        val nextAlpha = registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_TIMER,
+                            left = cx,
+                            top = cy,
+                            widthPx = v.width,
+                            heightPx = v.height,
+                            touchThrough = settings.timerTouchThrough
+                        )
+                        if (cx != lp.x || cy != lp.y || abs(lp.alpha - nextAlpha) > 0.005f) {
+                            mainHandler.post {
+                                if (v === timerView && timerViewAddedToWm) {
+                                    lp.x = cx
+                                    lp.y = cy
+                                    lp.alpha = nextAlpha
+                                    applyCutoutMode(lp)
+                                    runCatching { wm.updateViewLayout(v, lp) }
+                                }
+                            }
+                        }
+                    }
                 }
                 wm.addView(layout, lp)
                 timerView = layout
@@ -887,17 +936,27 @@ class OverlayService : Service() {
                         lp.x = (initialX + dx).coerceIn(safe.minX, maxStartX)
                         lp.y = (initialY + dy).coerceIn(safe.minY, maxStartY)
                         runCatching { wm.updateViewLayout(view, lp) }
+                        registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_TIMER,
+                            left = lp.x,
+                            top = lp.y,
+                            widthPx = view.width.coerceAtLeast(dp(40)),
+                            heightPx = view.height.coerceAtLeast(dp(24)),
+                            touchThrough = false
+                        )
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(holdRunnable)
                     if (moved) {
-                        lastAppliedTimerPosX = lp.x
-                        lastAppliedTimerPosY = lp.y
-                        scope.launch {
+                        val finalX = lp.x
+                        val finalY = lp.y
+                        lastAppliedTimerPosX = finalX
+                        lastAppliedTimerPosY = finalY
+                        ioScope.launch {
                             container.settingsStore.update {
-                                it.copy(timerPosX = lp.x, timerPosY = lp.y)
+                                it.copy(timerPosX = finalX, timerPosY = finalY)
                             }
                         }
                     } else if (!longHoldTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
@@ -911,7 +970,7 @@ class OverlayService : Service() {
     }
 
     private fun cycleTimerMode() {
-        scope.launch {
+        ioScope.launch {
             val cur = container.settingsStore.getCurrent()
             val availableModes = buildList {
                 add(1)
@@ -935,7 +994,7 @@ class OverlayService : Service() {
     }
 
     private fun toggleMode4() {
-        scope.launch {
+        ioScope.launch {
             val cur = container.settingsStore.getCurrent()
             if (!cur.timerMode4Active) {
                 if (!cur.timerMahMeterEnabled) return@launch
@@ -1130,16 +1189,25 @@ class OverlayService : Service() {
                     } else {
                         spec.second
                     }
-                    tv.text = displayText
-                    tv.contentDescription = "${spec.first}: $displayText"
+                    if (tv.text?.toString() != displayText) {
+                        tv.text = displayText
+                        tv.contentDescription = "${spec.first}: $displayText"
+                    }
                     descParts.add("${spec.first} $displayText")
                 }
             }
             if (!anyVisible) {
                 timerRows[0].visibility = View.VISIBLE
-                timerRows[0].text = OverlayDisplayFormatter.formatTimerRow1(effectiveMode, "—")
+                val fallbackText = OverlayDisplayFormatter.formatTimerRow1(effectiveMode, "—")
+                if (timerRows[0].text?.toString() != fallbackText) {
+                    timerRows[0].text = fallbackText
+                }
             }
-            view.contentDescription = descParts.joinToString(", ")
+            val nextDesc = descParts.joinToString(", ")
+            if (nextDesc != lastRenderedTimerDesc) {
+                lastRenderedTimerDesc = nextDesc
+                view.contentDescription = nextDesc
+            }
         } catch (t: Throwable) {
             OverlayDiagnosticsLogger.recordFailure(this, "FLOATING_TIMER", "render", t)
         }
@@ -1277,7 +1345,7 @@ class OverlayService : Service() {
         }
         lastCornerShiftConfigKey = configKey
         cornerShiftJob?.cancel()
-        cornerShiftJob = scope.launch {
+        cornerShiftJob = ioScope.launch {
             val intervalMs = intervalMin * 60_000L
             val bootId = currentBootId()
             while (isActive) {
@@ -1361,13 +1429,23 @@ class OverlayService : Service() {
 
             val effectiveInfoTouchThrough = s.infoTouchThrough
             val flags = buildNetInfoWindowFlags(effectiveInfoTouchThrough)
-            val desiredAlpha = computeNetInfoWindowAlpha(effectiveInfoTouchThrough)
             val safe = safeOverlayBoundsPx()
-            val widthPx = dp(s.infoWidthDp.coerceIn(35, 360)).coerceAtMost((safe.maxX - safe.minX).coerceAtLeast(dp(35)))
-            val heightPx = dp(s.infoHeightDp.coerceIn(35, 360)).coerceAtMost((safe.maxY - safe.minY).coerceAtLeast(dp(35)))
-            val maxStartX = (safe.maxX - widthPx).coerceAtLeast(safe.minX)
-            val maxStartY = (safe.maxY - heightPx).coerceAtLeast(safe.minY)
-            val (targetX, targetY) = computeInfoTargetPx(s, widthPx, heightPx)
+            val maxWidthPx = dp(s.infoWidthDp.coerceIn(35, 360)).coerceAtMost((safe.maxX - safe.minX).coerceAtLeast(dp(35)))
+            val maxHeightPx = dp(s.infoHeightDp.coerceIn(35, 360)).coerceAtMost((safe.maxY - safe.minY).coerceAtLeast(dp(35)))
+            // Use real measured size when available so the window and hitbox shrink tightly to visible content.
+            val estWidthPx = (infoView?.width ?: 0).takeIf { it > 0 }?.coerceAtMost(maxWidthPx) ?: maxWidthPx.coerceAtMost(dp(140))
+            val estHeightPx = (infoView?.height ?: 0).takeIf { it > 0 }?.coerceAtMost(maxHeightPx) ?: maxHeightPx.coerceAtMost(dp(80))
+            val maxStartX = (safe.maxX - estWidthPx).coerceAtLeast(safe.minX)
+            val maxStartY = (safe.maxY - estHeightPx).coerceAtLeast(safe.minY)
+            val (targetX, targetY) = computeInfoTargetPx(s, estWidthPx, estHeightPx)
+            val desiredAlpha = registerOpacityForOverlay(
+                id = OverlayOpacityCoordinator.ID_INFO,
+                left = targetX,
+                top = targetY,
+                widthPx = estWidthPx,
+                heightPx = estHeightPx,
+                touchThrough = effectiveInfoTouchThrough
+            )
 
             // Recreate the window ONLY when missing from WindowManager or when touch-through mode flips.
             // Never key recreation off `isAttachedToWindow` because it is false until the first traversal
@@ -1378,6 +1456,8 @@ class OverlayService : Service() {
             if (infoView == null || !infoViewAddedToWm || touchModeChanged) {
                 removeInfoViewSafe()
                 lastInfoStyleKey = ""
+                val hPad = dp(if (s.infoWidthDp < 70) 5 else 10)
+                val vPad = dp(if (s.infoHeightDp < 60) 4 else 8)
                 val tv = TextView(this).apply {
                     typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -1385,6 +1465,8 @@ class OverlayService : Service() {
                     ellipsize = TextUtils.TruncateAt.END
                     background = null
                     setPadding(0, 0, 0, 0)
+                    maxWidth = (maxWidthPx - hPad * 2).coerceAtLeast(dp(20))
+                    maxHeight = (maxHeightPx - vPad * 2).coerceAtLeast(dp(20))
                     isClickable = false
                     isLongClickable = false
                     isFocusable = false
@@ -1395,7 +1477,7 @@ class OverlayService : Service() {
                     clipChildren = true
                     clipToPadding = true
                     clipToOutline = s.infoBgEnabled
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    setPadding(hPad, vPad, hPad, vPad)
                     isClickable = !effectiveInfoTouchThrough
                     isLongClickable = !effectiveInfoTouchThrough
                     isFocusable = false
@@ -1407,14 +1489,14 @@ class OverlayService : Service() {
                     addView(
                         tv,
                         LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.MATCH_PARENT
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
                         )
                     )
                 }
                 val lp = WindowManager.LayoutParams(
-                    widthPx,
-                    heightPx,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
                     overlayWindowType(),
                     flags,
                     PixelFormat.TRANSLUCENT
@@ -1438,15 +1520,30 @@ class OverlayService : Service() {
                 }
                 layout.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                     val cur = settings
-                    if (cur.infoAutoCornerShift && v === infoView && infoViewAddedToWm && v.width > 0 && v.height > 0) {
-                        val (tx, ty) = computeInfoTargetPx(cur, v.width, v.height)
-                        if (tx != lp.x || ty != lp.y) {
+                    if (v === infoView && infoViewAddedToWm && v.width > 0 && v.height > 0) {
+                        val sBounds = safeOverlayBoundsPx()
+                        val (tx, ty) = if (cur.infoAutoCornerShift) {
+                            computeInfoTargetPx(cur, v.width, v.height)
+                        } else {
+                            val mx = (sBounds.maxX - v.width).coerceAtLeast(sBounds.minX)
+                            val my = (sBounds.maxY - v.height).coerceAtLeast(sBounds.minY)
+                            lp.x.coerceIn(sBounds.minX, mx) to lp.y.coerceIn(sBounds.minY, my)
+                        }
+                        val nextAlpha = registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_INFO,
+                            left = tx,
+                            top = ty,
+                            widthPx = v.width,
+                            heightPx = v.height,
+                            touchThrough = cur.infoTouchThrough
+                        )
+                        if (tx != lp.x || ty != lp.y || abs(lp.alpha - nextAlpha) > 0.005f) {
                             mainHandler.post {
-                                if (v === infoView && infoViewAddedToWm && settings.infoAutoCornerShift) {
+                                if (v === infoView && infoViewAddedToWm) {
                                     lp.x = tx
                                     lp.y = ty
                                     lp.flags = buildNetInfoWindowFlags(settings.infoTouchThrough)
-                                    lp.alpha = computeNetInfoWindowAlpha(settings.infoTouchThrough)
+                                    lp.alpha = nextAlpha
                                     applyCutoutMode(lp)
                                     runCatching { wm.updateViewLayout(v, lp) }
                                 }
@@ -1498,12 +1595,12 @@ class OverlayService : Service() {
                     lp.flags = flags
                     changed = true
                 }
-                if (lp.width != widthPx || lp.height != heightPx) {
-                    lp.width = widthPx
-                    lp.height = heightPx
+                if (lp.width != WindowManager.LayoutParams.WRAP_CONTENT || lp.height != WindowManager.LayoutParams.WRAP_CONTENT) {
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
                     changed = true
                 }
-                if (abs(lp.alpha - desiredAlpha) > 0.01f) {
+                if (abs(lp.alpha - desiredAlpha) > 0.005f) {
                     lp.alpha = desiredAlpha
                     changed = true
                 }
@@ -1607,7 +1704,14 @@ class OverlayService : Service() {
                         lp.x = (initialX + dx).coerceIn(safe.minX, maxStartX)
                         lp.y = (initialY + dy).coerceIn(safe.minY, maxStartY)
                         lp.flags = buildNetInfoWindowFlags(false)
-                        lp.alpha = computeNetInfoWindowAlpha(false)
+                        lp.alpha = registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_INFO,
+                            left = lp.x,
+                            top = lp.y,
+                            widthPx = view.width.coerceAtLeast(dp(40)),
+                            heightPx = view.height.coerceAtLeast(dp(24)),
+                            touchThrough = false
+                        )
                         applyCutoutMode(lp)
                         runCatching { wm.updateViewLayout(view, lp) }
                     }
@@ -1620,7 +1724,7 @@ class OverlayService : Service() {
                         lastAppliedInfoPosX = finalX
                         lastAppliedInfoPosY = finalY
                         lastAppliedInfoAutoShift = false
-                        scope.launch {
+                        ioScope.launch {
                             container.settingsStore.update {
                                 it.copy(
                                     infoAutoCornerShift = false,
@@ -1650,11 +1754,16 @@ class OverlayService : Service() {
         val effectiveOpacity = s.infoOpacity.coerceIn(0.15f, 1.0f)
         val alphaInt = (effectiveOpacity * 255f).roundToInt().coerceIn(38, 255)
 
+        val safe = safeOverlayBoundsPx()
+        val maxWidthPx = dp(s.infoWidthDp.coerceIn(35, 360)).coerceAtMost((safe.maxX - safe.minX).coerceAtLeast(dp(35)))
+        val maxHeightPx = dp(s.infoHeightDp.coerceIn(35, 360)).coerceAtMost((safe.maxY - safe.minY).coerceAtLeast(dp(35)))
         val hPad = dp(if (s.infoWidthDp < 70) 5 else 10)
         val vPad = dp(if (s.infoHeightDp < 60) 4 else 8)
         if (view.paddingLeft != hPad || view.paddingTop != vPad) {
             view.setPadding(hPad, vPad, hPad, vPad)
         }
+        tv.maxWidth = (maxWidthPx - hPad * 2).coerceAtLeast(dp(20))
+        tv.maxHeight = (maxHeightPx - vPad * 2).coerceAtLeast(dp(20))
 
         if (s.infoBgEnabled) {
             // Fresh drawable guarantees outline & SurfaceFlinger layer refresh cleanly in sync with text
@@ -1689,13 +1798,16 @@ class OverlayService : Service() {
             val s = settings
             val fields = s.selectedInfoFields()
             if (fields.isEmpty()) {
-                tv.text = "No fields selected"
+                if (lastRenderedInfoText != "No fields selected") {
+                    lastRenderedInfoText = "No fields selected"
+                    tv.text = "No fields selected"
+                }
                 return
             }
             val style = s.resolvedInfoDisplayStyle()
             val compact = s.resolvedTimerTimeFormat() == TimerTimeFormat.HYBRID
             val now = System.currentTimeMillis()
-            val hasUsageAccess = PermissionChecker.hasUsageAccess(this)
+            val hasUsageAccess = getCachedUsageAccess()
 
             // Only fetch all-time foreground power streak when that field is actually selected (cached 5s)
             if (fields.contains(InfoWindowField.CURRENT_APP_AVG_POWER_ALL_TIME_W) && hasUsageAccess) {
@@ -1713,8 +1825,16 @@ class OverlayService : Service() {
                     style = style
                 )
             }
-            tv.text = lines.joinToString("\n")
-            view.contentDescription = fields.zip(lines).joinToString(", ") { (f, l) -> "${f.label}: $l" }
+            val nextText = lines.joinToString("\n")
+            if (nextText != lastRenderedInfoText) {
+                lastRenderedInfoText = nextText
+                tv.text = nextText
+            }
+            val nextDesc = fields.zip(lines).joinToString(", ") { (f, l) -> "${f.label}: $l" }
+            if (nextDesc != lastRenderedInfoDesc) {
+                lastRenderedInfoDesc = nextDesc
+                view.contentDescription = nextDesc
+            }
         } catch (t: Throwable) {
             OverlayDiagnosticsLogger.recordFailure(this, "FLOATING_INFO", "render", t)
         }
@@ -1987,13 +2107,56 @@ class OverlayService : Service() {
         return flags
     }
 
-    private fun computeNetInfoWindowAlpha(touchThrough: Boolean): Float {
-        if (!touchThrough || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 1.0f
-        val maxTouchOpacity = runCatching {
-            getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch ?: 0.8f
-        }.getOrDefault(0.8f)
-        // Stay strictly below the OS threshold so HyperOS/Android 12+ InputDispatcher never blocks pass-through touches.
-        return minOf(0.75f, (maxTouchOpacity - 0.04f).coerceAtLeast(0.25f))
+    private fun getCachedUsageAccess(forceRefreshIfStale: Boolean = false): Boolean {
+        val nowEl = SystemClock.elapsedRealtime()
+        if (cachedUsageAccessCheckedAtMs == 0L || (forceRefreshIfStale && nowEl - cachedUsageAccessCheckedAtMs > 4_000L)) {
+            refreshUsageAccessCacheAsync()
+            if (cachedUsageAccessCheckedAtMs == 0L) {
+                // First cold check so initial attach doesn't falsely fail before async refresh lands
+                cachedHasUsageAccess = PermissionChecker.hasUsageAccess(this)
+                cachedUsageAccessCheckedAtMs = nowEl
+            }
+        }
+        return cachedHasUsageAccess
+    }
+
+    private fun refreshUsageAccessCacheAsync() {
+        ioScope.launch {
+            val granted = runCatching { PermissionChecker.hasUsageAccess(this@OverlayService) }.getOrDefault(false)
+            cachedHasUsageAccess = granted
+            cachedUsageAccessCheckedAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun registerOpacityForOverlay(
+        id: String,
+        left: Int,
+        top: Int,
+        widthPx: Int,
+        heightPx: Int,
+        touchThrough: Boolean
+    ): Float {
+        val bounds = Rect(left, top, left + widthPx.coerceAtLeast(1), top + heightPx.coerceAtLeast(1))
+        return OverlayOpacityCoordinator.registerOrUpdate(
+            context = this,
+            id = id,
+            rectPx = bounds,
+            requestedAlpha = 1.0f,
+            touchThrough = touchThrough
+        ) { nextAlpha ->
+            mainHandler.post {
+                val (v, lp) = when (id) {
+                    OverlayOpacityCoordinator.ID_TIMER -> timerView to timerParams
+                    OverlayOpacityCoordinator.ID_INFO -> infoView to infoParams
+                    OverlayOpacityCoordinator.ID_NET_INFO -> netInfoView to netInfoParams
+                    else -> null to null
+                }
+                if (v != null && lp != null && v.isAttachedToWindow && abs(lp.alpha - nextAlpha) > 0.005f) {
+                    lp.alpha = nextAlpha
+                    runCatching { wm.updateViewLayout(v, lp) }
+                }
+            }
+        }
     }
 
     private fun syncNetInfoOverlayIsolated(s: SupremeSettings) {
@@ -2068,7 +2231,14 @@ class OverlayService : Service() {
                     gravity = Gravity.TOP or Gravity.START
                     x = targetX
                     y = targetY
-                    alpha = computeNetInfoWindowAlpha(s.netInfoTouchThrough)
+                    alpha = registerOpacityForOverlay(
+                        id = OverlayOpacityCoordinator.ID_NET_INFO,
+                        left = targetX,
+                        top = targetY,
+                        widthPx = widthPx,
+                        heightPx = estHeightPx,
+                        touchThrough = s.netInfoTouchThrough
+                    )
                     applyCutoutMode(this)
                 }
                 if (s.netInfoTouchThrough) {
@@ -2077,25 +2247,47 @@ class OverlayService : Service() {
                     attachNetInfoTouchGesture(layout, lp, refs)
                 }
                 layout.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                    val mode = settings.resolvedNetInfoCornerMode()
-                    if (mode != NetInfoCornerMode.FREE && v === netInfoView && netInfoViewAddedToWm && v.width > 0 && v.height > 0) {
+                    if (v === netInfoView && netInfoViewAddedToWm && v.width > 0 && v.height > 0) {
+                        val mode = settings.resolvedNetInfoCornerMode()
                         val sBounds = safeOverlayBoundsPx()
-                        val snapped = OverlayPositionCalculator.computeNetInfoCornerTargetPx(
-                            screenWidthPx = sBounds.screenW,
-                            screenHeightPx = sBounds.screenH,
-                            windowWidthPx = v.width,
-                            windowHeightPx = v.height,
-                            cornerMode = mode,
-                            edgeMarginX = dp(10),
-                            topMarginY = sBounds.minY + dp(8),
-                            bottomMarginY = (sBounds.screenH - sBounds.maxY) + dp(8),
-                            safeMinX = sBounds.minX,
-                            safeMaxX = sBounds.maxX
+                        val target = if (mode != NetInfoCornerMode.FREE) {
+                            OverlayPositionCalculator.computeNetInfoCornerTargetPx(
+                                screenWidthPx = sBounds.screenW,
+                                screenHeightPx = sBounds.screenH,
+                                windowWidthPx = v.width,
+                                windowHeightPx = v.height,
+                                cornerMode = mode,
+                                edgeMarginX = dp(10),
+                                topMarginY = sBounds.minY + dp(8),
+                                bottomMarginY = (sBounds.screenH - sBounds.maxY) + dp(8),
+                                safeMinX = sBounds.minX,
+                                safeMaxX = sBounds.maxX
+                            )
+                        } else {
+                            val mx = (sBounds.maxX - v.width).coerceAtLeast(sBounds.minX)
+                            val my = (sBounds.maxY - v.height).coerceAtLeast(sBounds.minY)
+                            lp.x.coerceIn(sBounds.minX, mx) to lp.y.coerceIn(sBounds.minY, my)
+                        }
+                        val nx = target?.first ?: lp.x
+                        val ny = target?.second ?: lp.y
+                        val nextAlpha = registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_NET_INFO,
+                            left = nx,
+                            top = ny,
+                            widthPx = v.width,
+                            heightPx = v.height,
+                            touchThrough = settings.netInfoTouchThrough
                         )
-                        if (snapped != null && (snapped.first != lp.x || snapped.second != lp.y)) {
-                            lp.x = snapped.first
-                            lp.y = snapped.second
-                            runCatching { wm.updateViewLayout(v, lp) }
+                        if (nx != lp.x || ny != lp.y || abs(lp.alpha - nextAlpha) > 0.005f) {
+                            mainHandler.post {
+                                if (v === netInfoView && netInfoViewAddedToWm) {
+                                    lp.x = nx
+                                    lp.y = ny
+                                    lp.alpha = nextAlpha
+                                    applyCutoutMode(lp)
+                                    runCatching { wm.updateViewLayout(v, lp) }
+                                }
+                            }
                         }
                     }
                 }
@@ -2139,7 +2331,6 @@ class OverlayService : Service() {
                 lp.flags = flags
                 lp.width = widthPx
                 lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-                lp.alpha = computeNetInfoWindowAlpha(s.netInfoTouchThrough)
                 if (cornerTarget != null) {
                     lp.x = cornerTarget.first
                     lp.y = cornerTarget.second
@@ -2156,6 +2347,14 @@ class OverlayService : Service() {
                         lp.y = lp.y.coerceIn(safe.minY, maxStartY)
                     }
                 }
+                lp.alpha = registerOpacityForOverlay(
+                    id = OverlayOpacityCoordinator.ID_NET_INFO,
+                    left = lp.x,
+                    top = lp.y,
+                    widthPx = widthPx,
+                    heightPx = estHeightPx,
+                    touchThrough = s.netInfoTouchThrough
+                )
                 wm.updateViewLayout(netInfoView, lp)
             }
 
@@ -2467,7 +2666,7 @@ class OverlayService : Service() {
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (moved) return false
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    scope.launch {
+                    ioScope.launch {
                         container.settingsStore.update { cur ->
                             cur.copy(netInfoExpanded = !cur.netInfoExpanded)
                         }
@@ -2503,12 +2702,20 @@ class OverlayService : Service() {
                         moved = true
                     }
                     if (moved && !settings.netInfoPinned) {
-                        val dm = resources.displayMetrics
-                        val maxX = (dm.widthPixels - view.width.coerceAtLeast(dp(60))).coerceAtLeast(0)
-                        val maxY = (dm.heightPixels - view.height.coerceAtLeast(dp(40))).coerceAtLeast(0)
-                        lp.x = (initialX + dx).coerceIn(0, maxX)
-                        lp.y = (initialY + dy).coerceIn(0, maxY)
+                        val safe = safeOverlayBoundsPx()
+                        val maxX = (safe.maxX - view.width.coerceAtLeast(dp(60))).coerceAtLeast(safe.minX)
+                        val maxY = (safe.maxY - view.height.coerceAtLeast(dp(40))).coerceAtLeast(safe.minY)
+                        lp.x = (initialX + dx).coerceIn(safe.minX, maxX)
+                        lp.y = (initialY + dy).coerceIn(safe.minY, maxY)
                         runCatching { wm.updateViewLayout(view, lp) }
+                        registerOpacityForOverlay(
+                            id = OverlayOpacityCoordinator.ID_NET_INFO,
+                            left = lp.x,
+                            top = lp.y,
+                            widthPx = view.width.coerceAtLeast(dp(60)),
+                            heightPx = view.height.coerceAtLeast(dp(40)),
+                            touchThrough = false
+                        )
                     }
                     true
                 }
@@ -2516,13 +2723,15 @@ class OverlayService : Service() {
                     view.scaleX = 1.0f
                     view.scaleY = 1.0f
                     if (moved && !settings.netInfoPinned) {
-                        lastAppliedNetInfoPosX = lp.x
-                        lastAppliedNetInfoPosY = lp.y
-                        scope.launch {
+                        val finalX = lp.x
+                        val finalY = lp.y
+                        lastAppliedNetInfoPosX = finalX
+                        lastAppliedNetInfoPosY = finalY
+                        ioScope.launch {
                             container.settingsStore.update {
                                 it.copy(
-                                    netInfoPosX = lp.x,
-                                    netInfoPosY = lp.y,
+                                    netInfoPosX = finalX,
+                                    netInfoPosY = finalY,
                                     netInfoCornerMode = NetInfoCornerMode.FREE.key
                                 )
                             }
@@ -2637,7 +2846,7 @@ class OverlayService : Service() {
                 refs.extraLine1Tv.visibility == View.VISIBLE
             refs.detailsGroup.visibility = if (anyDetailVisible) View.VISIBLE else View.GONE
 
-            view.contentDescription = buildString {
+            val nextDesc = buildString {
                 append("Live Network HUD, Download ")
                 append(AdvancedNetworkEngine.formatSpeed(speed.instDownloadBytesPerSec, unit))
                 append(", Upload ")
@@ -2646,6 +2855,10 @@ class OverlayService : Service() {
                     append(", Session total ")
                     append(TimeAndFormatUtils.formatBytes(speed.sessionCombinedBytes))
                 }
+            }
+            if (nextDesc != lastRenderedNetInfoDesc) {
+                lastRenderedNetInfoDesc = nextDesc
+                view.contentDescription = nextDesc
             }
         } catch (t: Throwable) {
             OverlayDiagnosticsLogger.recordFailure(this, "FLOATING_NET_INFO", "render", t)
@@ -2721,7 +2934,7 @@ class OverlayService : Service() {
         val nowElapsed = SystemClock.elapsedRealtime()
         val attachGraceMs = 2_500L
 
-        if (s.floatingTimerEnabled && PermissionChecker.hasUsageAccess(this)) {
+        if (s.floatingTimerEnabled && getCachedUsageAccess()) {
             val missingOrStaleDetach = timerView == null ||
                 !timerViewAddedToWm ||
                 (!timerView!!.isAttachedToWindow && nowElapsed - timerAddedAtElapsedMs > attachGraceMs)
@@ -2776,17 +2989,20 @@ class OverlayService : Service() {
     }
 
     private fun removeTimerViewSafe() {
+        OverlayOpacityCoordinator.unregister(this, OverlayOpacityCoordinator.ID_TIMER)
         val old = timerView
         timerView = null
         timerParams = null
         timerViewAddedToWm = false
         timerAddedAtElapsedMs = 0L
         lastAppliedTimerTouchThrough = null
+        lastRenderedTimerDesc = null
         timerRows.clear()
         if (old != null) removeViewFromWindowManagerSafe(old)
     }
 
     private fun removeInfoViewSafe() {
+        OverlayOpacityCoordinator.unregister(this, OverlayOpacityCoordinator.ID_INFO)
         val old = infoView
         infoView = null
         infoParams = null
@@ -2794,10 +3010,13 @@ class OverlayService : Service() {
         infoViewAddedToWm = false
         infoAddedAtElapsedMs = 0L
         lastAppliedInfoTouchThrough = null
+        lastRenderedInfoText = null
+        lastRenderedInfoDesc = null
         if (old != null) removeViewFromWindowManagerSafe(old)
     }
 
     private fun removeNetInfoViewSafe() {
+        OverlayOpacityCoordinator.unregister(this, OverlayOpacityCoordinator.ID_NET_INFO)
         val old = netInfoView
         netInfoView = null
         netInfoParams = null
@@ -2808,6 +3027,7 @@ class OverlayService : Service() {
         lastAppliedNetInfoPosY = Int.MIN_VALUE
         lastAppliedNetInfoTouchThrough = null
         lastNetInfoStyledOpacity = -1f
+        lastRenderedNetInfoDesc = null
         if (old != null) removeViewFromWindowManagerSafe(old)
     }
 

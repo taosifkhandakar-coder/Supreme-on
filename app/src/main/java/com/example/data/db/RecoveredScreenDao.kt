@@ -78,6 +78,105 @@ interface RecoveredScreenDao {
     @Query("DELETE FROM measured_coverage_hours WHERE localDate BETWEEN :startDate AND :endDate")
     suspend fun deleteCoverageHoursInDateRange(startDate: String, endDate: String): Int
 
+    @Query(
+        """
+        UPDATE measured_coverage_hours
+        SET measuredAppMs = 0,
+            measuredAppIntervalsCompact = '',
+            hasMeasuredAppCoverage = 0
+        WHERE localDate BETWEEN :startDate AND :endDate
+        """
+    )
+    suspend fun clearAppCoverageFieldsInDateRange(startDate: String, endDate: String): Int
+
+    @Query(
+        """
+        UPDATE measured_coverage_hours
+        SET measuredScreenOnMs = 0,
+            measuredScreenIntervalsCompact = '',
+            hasMeasuredDeviceCoverage = 0,
+            durationOnly = 0
+        WHERE localDate BETWEEN :startDate AND :endDate
+        """
+    )
+    suspend fun clearDeviceCoverageFieldsInDateRange(startDate: String, endDate: String): Int
+
+    @Query(
+        """
+        DELETE FROM measured_coverage_hours
+        WHERE localDate BETWEEN :startDate AND :endDate
+          AND hasMeasuredAppCoverage = 0
+          AND hasMeasuredDeviceCoverage = 0
+        """
+    )
+    suspend fun deleteEmptyCoverageHoursInDateRange(startDate: String, endDate: String): Int
+
+    @Transaction
+    suspend fun clearAppCoverageInDateRange(startDate: String, endDate: String): Int {
+        val updated = clearAppCoverageFieldsInDateRange(startDate, endDate)
+        deleteEmptyCoverageHoursInDateRange(startDate, endDate)
+        return updated
+    }
+
+    @Transaction
+    suspend fun clearDeviceCoverageInDateRange(startDate: String, endDate: String): Int {
+        val updated = clearDeviceCoverageFieldsInDateRange(startDate, endDate)
+        deleteEmptyCoverageHoursInDateRange(startDate, endDate)
+        return updated
+    }
+
+    // --- Recovered Interval Coverage Ledger (enables true interval union H = (H_old ∪ R_new) \ M) ---
+    @Query("SELECT * FROM recovered_coverage_hours WHERE hourStartEpoch = :hourStart LIMIT 1")
+    suspend fun getRecoveredCoverageHour(hourStart: Long): RecoveredCoverageHourEntity?
+
+    @Query("SELECT * FROM recovered_coverage_hours WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch")
+    suspend fun getRecoveredCoverageHoursInEpochRange(startEpoch: Long, endEpoch: Long): List<RecoveredCoverageHourEntity>
+
+    @Query("SELECT * FROM recovered_coverage_hours ORDER BY hourStartEpoch ASC")
+    suspend fun getAllRecoveredCoverageHoursSync(): List<RecoveredCoverageHourEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecoveredCoverageHour(row: RecoveredCoverageHourEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecoveredCoverageHours(rows: List<RecoveredCoverageHourEntity>)
+
+    @Query("DELETE FROM recovered_coverage_hours WHERE hourStartEpoch = :hourStart")
+    suspend fun deleteRecoveredCoverageHour(hourStart: Long)
+
+    @Query("DELETE FROM recovered_coverage_hours WHERE localDate BETWEEN :startDate AND :endDate")
+    suspend fun deleteRecoveredCoverageHoursInDateRange(startDate: String, endDate: String): Int
+
+    @Query("DELETE FROM recovered_coverage_hours")
+    suspend fun deleteAllRecoveredCoverageHours(): Int
+
+    @Query("SELECT * FROM recovered_app_coverage_hours WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch")
+    suspend fun getRecoveredAppCoverageInEpochRange(startEpoch: Long, endEpoch: Long): List<RecoveredAppCoverageHourEntity>
+
+    @Query("SELECT * FROM recovered_app_coverage_hours ORDER BY hourStartEpoch ASC")
+    suspend fun getAllRecoveredAppCoverageSync(): List<RecoveredAppCoverageHourEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecoveredAppCoverage(rows: List<RecoveredAppCoverageHourEntity>)
+
+    @Query("DELETE FROM recovered_app_coverage_hours WHERE packageName = :pkg AND hourStartEpoch = :hourStart")
+    suspend fun deleteRecoveredAppCoverage(pkg: String, hourStart: Long)
+
+    @Query("DELETE FROM recovered_app_coverage_hours WHERE localDate BETWEEN :startDate AND :endDate")
+    suspend fun deleteRecoveredAppCoverageInDateRange(startDate: String, endDate: String): Int
+
+    @Query("DELETE FROM recovered_app_coverage_hours")
+    suspend fun deleteAllRecoveredAppCoverage(): Int
+
+    @Query("UPDATE recovered_hourly_app_screen SET isSealed = 1, updatedAtMs = :updatedAtMs WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun sealRecoveredHourlyAppsBefore(cutoffMs: Long, updatedAtMs: Long): Int
+
+    @Query("UPDATE recovered_hourly_device_screen SET isSealed = 1, updatedAtMs = :updatedAtMs WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun sealRecoveredHourlyDevicesBefore(cutoffMs: Long, updatedAtMs: Long): Int
+
+    @Query("DELETE FROM recovered_hourly_app_screen WHERE packageName = :pkg AND hourStartEpoch = :hourStart AND isSealed = 0")
+    suspend fun deleteUnsealedRecoveredHourlyApp(pkg: String, hourStart: Long)
+
     // --- Recovered Hourly App Screen Time (NO energy/mAh/charge columns) ---
     @Query("SELECT * FROM recovered_hourly_app_screen WHERE localDate = :localDate")
     suspend fun getRecoveredHourlyAppsForDateSync(localDate: String): List<RecoveredHourlyAppScreenEntity>
@@ -215,6 +314,8 @@ interface RecoveredScreenDao {
         val a = deleteAllRecoveredHourlyApps()
         val d = deleteAllRecoveredHourlyDevice()
         val day = deleteAllRecoveredDaily()
+        deleteAllRecoveredCoverageHours()
+        deleteAllRecoveredAppCoverage()
         return a + d + day
     }
 
@@ -223,6 +324,8 @@ interface RecoveredScreenDao {
         val a = deleteRecoveredHourlyAppsInDateRange(startDate, endDate)
         val d = deleteRecoveredHourlyDeviceInDateRange(startDate, endDate)
         val day = deleteRecoveredDailyInDateRange(startDate, endDate)
+        deleteRecoveredCoverageHoursInDateRange(startDate, endDate)
+        deleteRecoveredAppCoverageInDateRange(startDate, endDate)
         return a + d + day
     }
 }

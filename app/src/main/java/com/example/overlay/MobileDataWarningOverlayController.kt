@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -45,9 +46,11 @@ class MobileDataWarningOverlayController(context: Context) {
         appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
     private var rootView: View? = null
+    private var rootParams: WindowManager.LayoutParams? = null
     private var dismissRunnable: Runnable? = null
     private var countdownAnimator: ValueAnimator? = null
     private var isDismissing: Boolean = false
+    private var currentSide: String = MobileDataCycleEngine.SIDE_RIGHT
 
     companion object {
         const val AUTO_DISMISS_MS = 10_000L
@@ -85,7 +88,7 @@ class MobileDataWarningOverlayController(context: Context) {
 
     fun dismiss() {
         mainHandler.post {
-            dismissOnMainThread(animate = true, side = MobileDataCycleEngine.SIDE_RIGHT)
+            dismissOnMainThread(animate = true, side = currentSide)
         }
     }
 
@@ -303,18 +306,46 @@ class MobileDataWarningOverlayController(context: Context) {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        // Start non-touchable during slide-in animation so the animating/translucent margin never swallows touches.
+        val animatingFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        val settledFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+        val screenLeft = if (isLeft) 0 else (dm.widthPixels - targetWidthPx).coerceAtLeast(0)
+        val estTop = dp(topOffsetDp)
+        val estBounds = Rect(screenLeft, estTop, screenLeft + targetWidthPx, estTop + dp(72))
+        val initialAlpha = OverlayOpacityCoordinator.registerOrUpdate(
+            context = appContext,
+            id = OverlayOpacityCoordinator.ID_MOBILE_WARNING,
+            rectPx = estBounds,
+            requestedAlpha = 1.0f,
+            touchThrough = true
+        ) { nextAlpha ->
+            mainHandler.post {
+                val curView = rootView
+                val curLp = rootParams
+                if (curView != null && curLp != null && kotlin.math.abs(curLp.alpha - nextAlpha) > 0.005f) {
+                    curLp.alpha = nextAlpha
+                    runCatching { wm.updateViewLayout(curView, curLp) }
+                }
+            }
+        }
+
         val lp = WindowManager.LayoutParams(
             targetWidthPx,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             windowType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            animatingFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or if (isLeft) Gravity.START else Gravity.END
             x = 0
-            y = dp(topOffsetDp)
+            y = estTop
+            alpha = initialAlpha
             // Explicitly NEVER alter orientation
             screenOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -322,12 +353,16 @@ class MobileDataWarningOverlayController(context: Context) {
         try {
             wm.addView(container, lp)
             rootView = container
+            rootParams = lp
+            currentSide = side
         } catch (_: Exception) {
+            OverlayOpacityCoordinator.unregister(appContext, OverlayOpacityCoordinator.ID_MOBILE_WARNING)
             rootView = null
+            rootParams = null
             return
         }
 
-        // Slide-in animation from chosen side edge
+        // Slide-in animation from chosen side edge; become touchable only once fully settled on screen.
         val startTx = if (isLeft) -targetWidthPx.toFloat() else targetWidthPx.toFloat()
         pill.translationX = startTx
         pill.alpha = 0f
@@ -336,6 +371,29 @@ class MobileDataWarningOverlayController(context: Context) {
             .alpha(1f)
             .setDuration(ENTER_ANIM_MS)
             .setInterpolator(DecelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    val curView = rootView
+                    val curLp = rootParams
+                    if (!isDismissing && curView === container && curLp != null) {
+                        val settledBounds = Rect(
+                            screenLeft,
+                            curLp.y,
+                            screenLeft + curView.width.coerceAtLeast(targetWidthPx),
+                            curLp.y + curView.height.coerceAtLeast(dp(64))
+                        )
+                        curLp.flags = settledFlags
+                        curLp.alpha = OverlayOpacityCoordinator.registerOrUpdate(
+                            context = appContext,
+                            id = OverlayOpacityCoordinator.ID_MOBILE_WARNING,
+                            rectPx = settledBounds,
+                            requestedAlpha = 1.0f,
+                            touchThrough = false
+                        ) { _ -> }
+                        runCatching { wm.updateViewLayout(curView, curLp) }
+                    }
+                }
+            })
             .start()
 
         // 10-second linear countdown bar
@@ -365,6 +423,14 @@ class MobileDataWarningOverlayController(context: Context) {
         countdownAnimator?.cancel()
         countdownAnimator = null
 
+        // Immediately drop touch interception as exit begins so the sliding-out pill never blocks taps.
+        val lp = rootParams
+        val wm = windowManager
+        if (lp != null && wm != null) {
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            runCatching { wm.updateViewLayout(current, lp) }
+        }
+
         val pill = (current as? FrameLayout)?.getChildAt(0)
         if (!animate || pill == null) {
             removeViewImmediately()
@@ -374,6 +440,7 @@ class MobileDataWarningOverlayController(context: Context) {
         val isLeft = side == MobileDataCycleEngine.SIDE_LEFT
         val exitTx = if (isLeft) -(pill.width.coerceAtLeast(dp(180))).toFloat() else (pill.width.coerceAtLeast(dp(180))).toFloat()
         pill.animate()
+            .setListener(null)
             .translationX(exitTx)
             .alpha(0f)
             .setDuration(EXIT_ANIM_MS)
@@ -395,10 +462,13 @@ class MobileDataWarningOverlayController(context: Context) {
         dismissRunnable = null
         countdownAnimator?.cancel()
         countdownAnimator = null
+        OverlayOpacityCoordinator.unregister(appContext, OverlayOpacityCoordinator.ID_MOBILE_WARNING)
         val v = rootView
         rootView = null
+        rootParams = null
         isDismissing = false
         if (v != null && windowManager != null) {
+            ((v as? FrameLayout)?.getChildAt(0))?.animate()?.setListener(null)?.cancel()
             try {
                 windowManager.removeViewImmediate(v)
             } catch (_: Exception) {

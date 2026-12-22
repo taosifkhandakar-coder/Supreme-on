@@ -2,6 +2,7 @@ package com.example
 
 import com.example.domain.BatteryStatsCheckinParser
 import com.example.domain.MobileDataCycleEngine
+import com.example.domain.OsNetworkHourSnapshot
 import com.example.domain.RawUidNetworkUsage
 import com.example.monitoring.NetworkAndUsageStatsReader
 import com.example.monitoring.RawUsageEventRecord
@@ -278,6 +279,91 @@ class SupremeOnSixWorkstreamsTest {
         assertTrue(eval.shouldPersistBaseline)
         assertEquals(15L * mb, eval.triggeredDeltaBytes)
         assertEquals(115L * mb, eval.nextBaselineBytes)
+    }
+
+    // ==================== Network total reconciliation safety ====================
+
+    @Test
+    fun deviceWideTotalsCannotBeRaisedByUidOrTetherAttributionSums() {
+        // A successful device summary wins even when the sum of UID rows is larger.
+        assertEquals(
+            483_400_000L,
+            NetworkAndUsageStatsReader.resolveAuthoritativeDeviceBytes(614_500_000L, 483_400_000L)
+        )
+        // A successful zero-byte summary is still authoritative.
+        assertEquals(
+            0L,
+            NetworkAndUsageStatsReader.resolveAuthoritativeDeviceBytes(128_200_000L, 0L)
+        )
+        // Only when Android's device-wide query is unavailable may UID sums be used as fallback.
+        assertEquals(
+            614_500_000L,
+            NetworkAndUsageStatsReader.resolveAuthoritativeDeviceBytes(614_500_000L, null)
+        )
+    }
+
+    @Test
+    fun partialUidQueryMustNotBeCommittedBeforeFallback() {
+        assertFalse(NetworkAndUsageStatsReader.shouldCommitUidSnapshot(false, true))
+        assertFalse(NetworkAndUsageStatsReader.shouldCommitUidSnapshot(false, false))
+        assertFalse(NetworkAndUsageStatsReader.shouldCommitUidSnapshot(true, false))
+        assertTrue(NetworkAndUsageStatsReader.shouldCommitUidSnapshot(true, true))
+    }
+
+    @Test
+    fun hourlySyncRequiresBothTransportCountersForEveryTargetHour() {
+        val hourA = 1_000L
+        val hourB = 2_000L
+        val complete = OsNetworkHourSnapshot(
+            deviceWifiRxBytes = 10L,
+            deviceWifiTxBytes = 20L,
+            deviceMobileRxBytes = 30L,
+            deviceMobileTxBytes = 40L,
+            hasAuthoritativeDeviceWifiTotals = true,
+            hasAuthoritativeDeviceMobileTotals = true
+        )
+        val zeroUsage = OsNetworkHourSnapshot(
+            deviceWifiRxBytes = 0L,
+            deviceWifiTxBytes = 0L,
+            deviceMobileRxBytes = 0L,
+            deviceMobileTxBytes = 0L,
+            hasAuthoritativeDeviceWifiTotals = true,
+            hasAuthoritativeDeviceMobileTotals = true
+        )
+        val uidOnlyFallback = OsNetworkHourSnapshot(10L, 20L, 30L, 40L)
+        val wifiOnly = OsNetworkHourSnapshot(
+            deviceWifiRxBytes = 10L,
+            deviceWifiTxBytes = 20L,
+            deviceMobileRxBytes = null,
+            deviceMobileTxBytes = null,
+            hasAuthoritativeDeviceWifiTotals = true
+        )
+        assertTrue(
+            NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(
+                setOf(hourA, hourB), mapOf(hourA to complete, hourB to complete)
+            )
+        )
+        // A successful zero-traffic result is complete, not a missing measurement.
+        assertTrue(
+            NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(
+                setOf(hourA), mapOf(hourA to zeroUsage)
+            )
+        )
+        assertFalse(
+            NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(
+                setOf(hourA, hourB), mapOf(hourA to complete, hourB to wifiOnly)
+            )
+        )
+        assertFalse(
+            NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(
+                setOf(hourA), mapOf(hourA to uidOnlyFallback)
+            )
+        )
+        assertFalse(
+            NetworkAndUsageStatsReader.hasCompleteDeviceHourlySnapshots(
+                setOf(hourA, hourB), mapOf(hourA to complete)
+            )
+        )
     }
 
     // ==================== 6. HyperOS Network Bucket Clipping ====================

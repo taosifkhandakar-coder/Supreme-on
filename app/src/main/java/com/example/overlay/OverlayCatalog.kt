@@ -391,32 +391,45 @@ object OverlayPositionCalculator {
 object OverlayDiagnosticsLogger {
     private const val FILE_NAME = "overlay_diagnostics.log"
     private const val MAX_BYTES = 64 * 1024L
+    private val fileLock = Any()
+    private val executor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "overlay-diag-logger").apply { isDaemon = true }
+    }
 
     fun recordFailure(context: Context, overlay: String, stage: String, throwable: Throwable) {
+        val appCtx = context.applicationContext
+        val sw = StringWriter()
+        throwable.printStackTrace(PrintWriter(sw))
+        val stack = sw.toString()
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+        val line = "[$ts] [$overlay] stage=$stage error=${throwable.javaClass.simpleName}: ${throwable.message}\n$stack\n"
         try {
-            val file = File(context.filesDir, FILE_NAME)
-            if (file.exists() && file.length() > MAX_BYTES) {
-                val tail = file.readText().takeLast((MAX_BYTES / 2).toInt())
-                file.writeText(tail)
-            }
-            val sw = StringWriter()
-            throwable.printStackTrace(PrintWriter(sw))
-            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-            file.appendText("[$ts] [$overlay] stage=$stage error=${throwable.javaClass.simpleName}: ${throwable.message}\n$sw\n")
-        } catch (_: Exception) {
+            executor.execute { writeLineLocked(appCtx, line) }
+        } catch (_: Throwable) {
         }
     }
 
     fun recordEvent(context: Context, overlay: String, stage: String, detail: String) {
+        val appCtx = context.applicationContext
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+        val line = "[$ts] [$overlay] stage=$stage $detail\n"
         try {
-            val file = File(context.filesDir, FILE_NAME)
-            if (file.exists() && file.length() > MAX_BYTES) {
-                val tail = file.readText().takeLast((MAX_BYTES / 2).toInt())
-                file.writeText(tail)
+            executor.execute { writeLineLocked(appCtx, line) }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun writeLineLocked(context: Context, line: String) {
+        synchronized(fileLock) {
+            try {
+                val file = File(context.filesDir, FILE_NAME)
+                if (file.exists() && file.length() > MAX_BYTES) {
+                    val tail = file.readText().takeLast((MAX_BYTES / 2).toInt())
+                    file.writeText(tail)
+                }
+                file.appendText(line)
+            } catch (_: Exception) {
             }
-            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-            file.appendText("[$ts] [$overlay] stage=$stage $detail\n")
-        } catch (_: Exception) {
         }
     }
 }

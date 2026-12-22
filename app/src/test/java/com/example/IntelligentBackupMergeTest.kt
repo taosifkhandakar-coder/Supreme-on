@@ -766,12 +766,12 @@ class IntelligentBackupMergeTest {
             packageName = "com.rec.a", hourStartEpoch = h10, localDate = date,
             year = 2025, month = 12, dayOfMonth = 14, hourOfDay = 10,
             totalForegroundMs = 600_000L, sessionCount = 1,
-            source = MeasurementQuality.RECOVERED, updatedAtMs = h10
+            measurementQuality = MeasurementQuality.RECOVERED, updatedAtMs = h10
         )
         val recDev = com.example.data.db.RecoveredHourlyDeviceScreenEntity(
             hourStartEpoch = h10, localDate = date, year = 2025, month = 12, dayOfMonth = 14, hourOfDay = 10,
             screenOnMs = 600_000L, screenOffMs = 0L,
-            source = MeasurementQuality.RECOVERED, updatedAtMs = h10, osScreenOnMs = 2_400_000L
+            quality = MeasurementQuality.RECOVERED, updatedAtMs = h10, osScreenOnMs = 2_400_000L
         )
         val existing = BackupDataset(
             hourlyDeviceAggregates = listOf(measuredDev),

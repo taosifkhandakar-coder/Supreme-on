@@ -366,8 +366,11 @@ interface UsageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDailyAggregate(aggregate: DailyAggregateEntity)
 
-    @Query("SELECT * FROM daily_aggregates WHERE localDate = :localDate LIMIT 1")
-    suspend fun getDailyAggregateForDateSync(localDate: String): DailyAggregateEntity?
+    @Query("UPDATE hourly_app_aggregates SET isSealed = 1, updatedAtMs = :updatedAtMs WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun sealMeasuredHourlyAppsBefore(cutoffMs: Long, updatedAtMs: Long): Int
+
+    @Query("UPDATE hourly_device_aggregates SET isSealed = 1, updatedAtMs = :updatedAtMs WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun sealMeasuredHourlyDevicesBefore(cutoffMs: Long, updatedAtMs: Long): Int
 
     @Query("SELECT * FROM hourly_app_aggregates WHERE localDate = :localDate")
     suspend fun getHourlyAppAggregatesForDate(localDate: String): List<HourlyAppAggregateEntity>
@@ -945,13 +948,6 @@ interface BatteryDao {
 
     @Query("SELECT * FROM raw_battery_samples WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     suspend fun getSamplesForSession(sessionId: Long): List<RawBatterySampleEntity>
-
-    @Query("SELECT EXISTS(SELECT 1 FROM raw_battery_samples WHERE sessionId = :sessionId AND timestamp > :startTimeMs AND timestamp < :endTimeMs AND isScreenOn = 0)")
-    suspend fun hasScreenOffSamplesForSessionBetween(sessionId: Long, startTimeMs: Long, endTimeMs: Long): Boolean
-
-    /** Marks OFF sample intervals as mAh-excluded when the exact boundary pair owns their entire span. */
-    @Query("UPDATE raw_battery_samples SET excludeMahFromAttribution = 1 WHERE sessionId = :sessionId AND timestamp > :startTimeMs AND timestamp <= :endTimeMs AND isScreenOn = 0")
-    suspend fun markScreenOffBoundaryIntervalsMahExcluded(sessionId: Long, startTimeMs: Long, endTimeMs: Long): Int
 
     @Query("SELECT * FROM raw_battery_samples WHERE sessionId = :sessionId ORDER BY timestamp ASC LIMIT :limit OFFSET :offset")
     suspend fun getSamplesForSessionPaged(sessionId: Long, limit: Int, offset: Int): List<RawBatterySampleEntity>

@@ -83,15 +83,24 @@ data class OsNetworkHourSnapshot(
     val deviceMobileTxBytes: Long?,
     val byUid: Map<Int, OsNetworkHourBytes> = emptyMap(),
     val byPackage: Map<String, OsNetworkHourBytes> = emptyMap(),
-    /** True when the reader successfully covered this hour's UID-level Wi-Fi statistics, including zero traffic. */
-    val wifiUidStatsAvailable: Boolean = false,
-    /** True when the reader successfully covered this hour's UID-level mobile statistics, including zero traffic. */
-    val mobileUidStatsAvailable: Boolean = false
+    /** True only when the corresponding device-wide querySummaryForDevice call succeeded. */
+    val hasAuthoritativeDeviceWifiTotals: Boolean = false,
+    val hasAuthoritativeDeviceMobileTotals: Boolean = false,
+    /** True only when the UID query completed for the entire hour/transport. */
+    val hasCompleteWifiUidAttribution: Boolean = false,
+    val hasCompleteMobileUidAttribution: Boolean = false
 ) {
     val hasDeviceBytes: Boolean
         get() = deviceWifiRxBytes != null || deviceWifiTxBytes != null ||
             deviceMobileRxBytes != null || deviceMobileTxBytes != null
 }
+
+data class MeasuredNetFields(
+    val hasWifiRx: Boolean,
+    val hasWifiTx: Boolean,
+    val hasMobileRx: Boolean,
+    val hasMobileTx: Boolean
+)
 
 data class EstimationBaselineInput(
     val measuredHourlyApps: List<HourlyAppAggregateEntity>,
@@ -145,7 +154,7 @@ data class EstimationHourResult(
  * Zero Android dependencies. Reads ONLY measured baseline tables and NEVER writes to them.
  */
 object EstimationEngine {
-    const val MODEL_VERSION = 3
+    const val MODEL_VERSION = 2
     private const val ONE_HOUR_MS = 3_600_000.0
     private const val MS_PER_DAY = 86_400_000.0
 
@@ -673,15 +682,32 @@ object EstimationEngine {
         measuredMobileHours: Set<Long> = emptySet(),
         measuredDeviceOnByHour: Map<Long, Long> = emptyMap(),
         measuredAppSumByHour: Map<Long, Long> = emptyMap(),
-        measuredWifiRxHours: Set<Long> = emptySet(),
-        measuredWifiTxHours: Set<Long> = emptySet(),
-        measuredMobileRxHours: Set<Long> = emptySet(),
-        measuredMobileTxHours: Set<Long> = emptySet(),
-        measuredAppNetworkByHour: Map<Pair<String, Long>, OsNetworkHourBytes> = emptyMap()
+        measuredWifiRxHours: Set<Long> = measuredWifiHours,
+        measuredWifiTxHours: Set<Long> = measuredWifiHours,
+        measuredMobileRxHours: Set<Long> = measuredMobileHours,
+        measuredMobileTxHours: Set<Long> = measuredMobileHours,
+        measuredAppNetByKey: Map<Pair<String, Long>, MeasuredNetFields> = emptyMap()
     ): EstimationHourResult {
         val devProfile = profileSet.deviceProfile
         if (profileSet.status == EstimationStatuses.INSUFFICIENT_BASELINE || devProfile == null) {
-            return EstimationHourResult(emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+            return buildOsNetworkOnlyResult(
+                recoveredApps = recoveredApps,
+                recoveredDevices = recoveredDevices,
+                osNetworkByAppHour = osNetworkByAppHour,
+                osNetworkByHour = osNetworkByHour,
+                packageUids = packageUids,
+                measuredWifiRxHours = measuredWifiRxHours,
+                measuredWifiTxHours = measuredWifiTxHours,
+                measuredMobileRxHours = measuredMobileRxHours,
+                measuredMobileTxHours = measuredMobileTxHours,
+                measuredAppNetByKey = measuredAppNetByKey,
+                nowMs = nowMs
+            )
+        }
+
+        val uidToPkg = mutableMapOf<Int, String>()
+        for ((pkg, uid) in packageUids) {
+            if (uid >= 0 && uid !in uidToPkg) uidToPkg[uid] = pkg
         }
 
         val recAppsByHour = recoveredApps
@@ -692,13 +718,16 @@ object EstimationEngine {
             .filter { it.hourStartEpoch !in measuredHourEpochs }
             .associateBy { it.hourStartEpoch }
         val networkOnlyHours = osNetworkByHour.keys.filter { h ->
-            ((h !in measuredWifiHours && h !in measuredWifiRxHours) ||
-                (h !in measuredWifiHours && h !in measuredWifiTxHours) ||
-                (h !in measuredMobileHours && h !in measuredMobileRxHours) ||
-                (h !in measuredMobileHours && h !in measuredMobileTxHours)) &&
-                osNetworkByHour[h]?.hasDeviceBytes == true
+            val snap = osNetworkByHour[h] ?: return@filter false
+            val missingAnyField = h !in measuredWifiRxHours || h !in measuredWifiTxHours ||
+                h !in measuredMobileRxHours || h !in measuredMobileTxHours
+            missingAnyField && (snap.hasDeviceBytes || snap.byPackage.isNotEmpty() || snap.byUid.isNotEmpty())
         }
-        val allHours = (recAppsByHour.keys + recDevByHour.keys + networkOnlyHours).sorted()
+        val appNetOnlyHours = osNetworkByAppHour.keys.map { it.second }.distinct().filter { h ->
+            h !in measuredWifiRxHours || h !in measuredWifiTxHours ||
+                h !in measuredMobileRxHours || h !in measuredMobileTxHours
+        }
+        val allHours = (recAppsByHour.keys + recDevByHour.keys + networkOnlyHours + appNetOnlyHours).sorted()
 
         val estApps = mutableListOf<EstimatedHourlyAppEntity>()
         val estDevices = mutableListOf<EstimatedHourlyDeviceEntity>()
@@ -752,13 +781,10 @@ object EstimationEngine {
             val recoveredScreenOffMs = (hDev?.screenOffMs ?: 0L).coerceIn(0L, (remainingDevOnMs - recoveredScreenOnMs).coerceAtLeast(0L))
             val recOnHours = recoveredScreenOnMs.toDouble() / ONE_HOUR_MS
             val recOffHours = recoveredScreenOffMs.toDouble() / ONE_HOUR_MS
-            // Legacy transport-wide flags remain supported for existing call sites/tests. New
-            // coordinator callers pass direction-specific coverage so one known direction never
-            // suppresses recovery of the other direction.
-            val wifiRxMeasuredHere = hourStart in measuredWifiHours || hourStart in measuredWifiRxHours
-            val wifiTxMeasuredHere = hourStart in measuredWifiHours || hourStart in measuredWifiTxHours
-            val mobileRxMeasuredHere = hourStart in measuredMobileHours || hourStart in measuredMobileRxHours
-            val mobileTxMeasuredHere = hourStart in measuredMobileHours || hourStart in measuredMobileTxHours
+            val wifiRxMeasuredHere = hourStart in measuredWifiRxHours
+            val wifiTxMeasuredHere = hourStart in measuredWifiTxHours
+            val mobileRxMeasuredHere = hourStart in measuredMobileRxHours
+            val mobileTxMeasuredHere = hourStart in measuredMobileTxHours
 
             // Per-app raw estimates before device cap
             data class PendingApp(
@@ -804,16 +830,16 @@ object EstimationEngine {
                 val launchesPerSess = profile?.launchesPerSession ?: prior.launchesPerSession
                 val conf = (profile?.confidence ?: config.minConfidence).coerceIn(config.minConfidence, config.maxConfidence)
 
-                // Network usage is NEVER estimated — strictly recovered from Android NetworkStatsManager (null if unavailable).
+                // Network usage is NEVER estimated — strictly recovered from Android NetworkStatsManager per field.
                 val pkgUid = packageUids[r.packageName]
                 val osNet = osNetworkByAppHour[r.packageName to hourStart]
                     ?: (if (pkgUid != null && pkgUid >= 0) hourNetSnapshot?.byUid?.get(pkgUid) else null)
                     ?: hourNetSnapshot?.byPackage?.get(r.packageName)
-                val measuredAppNet = measuredAppNetworkByHour[r.packageName to hourStart]
-                val wRx = if (measuredAppNet?.wifiRxBytes != null) null else osNet?.wifiRxBytes?.coerceAtLeast(0L)
-                val wTx = if (measuredAppNet?.wifiTxBytes != null) null else osNet?.wifiTxBytes?.coerceAtLeast(0L)
-                val mRx = if (measuredAppNet?.mobileRxBytes != null) null else osNet?.mobileRxBytes?.coerceAtLeast(0L)
-                val mTx = if (measuredAppNet?.mobileTxBytes != null) null else osNet?.mobileTxBytes?.coerceAtLeast(0L)
+                val appNetMeasured = measuredAppNetByKey[r.packageName to hourStart]
+                val wRx = if (wifiRxMeasuredHere || appNetMeasured?.hasWifiRx == true) null else osNet?.wifiRxBytes?.coerceAtLeast(0L)
+                val wTx = if (wifiTxMeasuredHere || appNetMeasured?.hasWifiTx == true) null else osNet?.wifiTxBytes?.coerceAtLeast(0L)
+                val mRx = if (mobileRxMeasuredHere || appNetMeasured?.hasMobileRx == true) null else osNet?.mobileRxBytes?.coerceAtLeast(0L)
+                val mTx = if (mobileTxMeasuredHere || appNetMeasured?.hasMobileTx == true) null else osNet?.mobileTxBytes?.coerceAtLeast(0L)
 
                 PendingApp(
                     src = r,
@@ -962,27 +988,79 @@ object EstimationEngine {
                 (confWeightedSum / confWeightDenom).coerceIn(config.minConfidence, config.maxConfidence)
             } else config.minConfidence
 
-            // Device network totals come strictly from OS NetworkStatsManager recovery (never fabricated/estimated).
+            // Also recover background-only app OS network bytes (0ms foreground in this hour).
+            val fgPkgsThisHour = pending.mapTo(mutableSetOf()) { it.src.packageName }
+            val bgAppNetCandidates = collectAppNetCandidatesForHour(
+                hourStart = hourStart,
+                hourNetSnapshot = hourNetSnapshot,
+                osNetworkByAppHour = osNetworkByAppHour,
+                uidToPkg = uidToPkg,
+                excludePackages = fgPkgsThisHour,
+                wifiRxMeasuredHere = wifiRxMeasuredHere,
+                wifiTxMeasuredHere = wifiTxMeasuredHere,
+                mobileRxMeasuredHere = mobileRxMeasuredHere,
+                mobileTxMeasuredHere = mobileTxMeasuredHere,
+                measuredAppNetByKey = measuredAppNetByKey
+            )
+            for ((pkg, netBytes) in bgAppNetCandidates) {
+                estApps.add(
+                    EstimatedHourlyAppEntity(
+                        packageName = pkg,
+                        hourStartEpoch = hourStart,
+                        localDate = localDate,
+                        year = year,
+                        month = month,
+                        dayOfMonth = day,
+                        hourOfDay = hourOfDay,
+                        totalForegroundMs = 0L,
+                        onBatteryForegroundMs = 0L,
+                        chargingForegroundMs = 0L,
+                        sessionCount = 0,
+                        launchCount = 0,
+                        attributedMah = null,
+                        attributedEnergyJ = null,
+                        wifiRxBytes = netBytes.wifiRxBytes,
+                        wifiTxBytes = netBytes.wifiTxBytes,
+                        mobileRxBytes = netBytes.mobileRxBytes,
+                        mobileTxBytes = netBytes.mobileTxBytes,
+                        measurementQuality = MeasurementQuality.RECOVERED,
+                        confidence = 1.0,
+                        sourceTier = EstimationSourceTiers.OS_NETWORK_HISTORY,
+                        modelVersion = MODEL_VERSION,
+                        computedAtMs = nowMs
+                    )
+                )
+            }
+
+            // Device network totals come strictly from OS NetworkStatsManager recovery per field (never fabricated).
             // Deduplicate shared UIDs so multiple packages sharing one Android UID never multiply device bytes.
             val uidDedupedPending = pending.distinctBy { p ->
                 val uid = packageUids[p.src.packageName]
                 if (uid != null && uid >= 0) "uid:$uid" else "pkg:${p.src.packageName}"
             }
+            val uidDedupedBg = bgAppNetCandidates.entries.distinctBy { (pkg, _) ->
+                val uid = packageUids[pkg]
+                if (uid != null && uid >= 0) "uid:$uid" else "pkg:$pkg"
+            }
             val devWifiRx = if (wifiRxMeasuredHere) null else {
-                hourNetSnapshot?.deviceWifiRxBytes
-                    ?: uidDedupedPending.mapNotNull { it.wifiRx }.takeIf { it.isNotEmpty() }?.sum()
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceWifiTotals }?.deviceWifiRxBytes
+                    ?: (uidDedupedPending.mapNotNull { it.wifiRx } + uidDedupedBg.mapNotNull { it.value.wifiRxBytes })
+                        .takeIf { it.isNotEmpty() }?.sum()
             }
             val devWifiTx = if (wifiTxMeasuredHere) null else {
-                hourNetSnapshot?.deviceWifiTxBytes
-                    ?: uidDedupedPending.mapNotNull { it.wifiTx }.takeIf { it.isNotEmpty() }?.sum()
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceWifiTotals }?.deviceWifiTxBytes
+                    ?: (uidDedupedPending.mapNotNull { it.wifiTx } + uidDedupedBg.mapNotNull { it.value.wifiTxBytes })
+                        .takeIf { it.isNotEmpty() }?.sum()
             }
             val devMobileRx = if (mobileRxMeasuredHere) null else {
-                hourNetSnapshot?.deviceMobileRxBytes
-                    ?: uidDedupedPending.mapNotNull { it.mobileRx }.takeIf { it.isNotEmpty() }?.sum()
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceMobileTotals }?.deviceMobileRxBytes
+                    ?: (uidDedupedPending.mapNotNull { it.mobileRx } + uidDedupedBg.mapNotNull { it.value.mobileRxBytes })
+                        .takeIf { it.isNotEmpty() }?.sum()
             }
             val devMobileTx = if (mobileTxMeasuredHere) null else {
-                hourNetSnapshot?.deviceMobileTxBytes
-                    ?: uidDedupedPending.mapNotNull { it.mobileTx }.takeIf { it.isNotEmpty() }?.sum()
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceMobileTotals }?.deviceMobileTxBytes
+                    ?: (uidDedupedPending.mapNotNull { it.mobileTx } + uidDedupedBg.mapNotNull { it.value.mobileTxBytes })
+                        .takeIf { it.isNotEmpty() }?.sum()
             }
 
             val hasAnyDevNetwork = devWifiRx != null || devWifiTx != null || devMobileRx != null || devMobileTx != null
@@ -1050,6 +1128,228 @@ object EstimationEngine {
             tbAppRows = estTbApps,
             tbDeviceRows = estTbDevices,
             dailyRows = dailyRows
+        )
+    }
+
+    /**
+     * Collects per-package OS network byte totals for an hour (including background-only apps
+     * with 0 ms foreground), respecting per-field measured flags independently.
+     */
+    private fun collectAppNetCandidatesForHour(
+        hourStart: Long,
+        hourNetSnapshot: OsNetworkHourSnapshot?,
+        osNetworkByAppHour: Map<Pair<String, Long>, OsNetworkHourBytes>,
+        uidToPkg: Map<Int, String>,
+        excludePackages: Set<String>,
+        wifiRxMeasuredHere: Boolean,
+        wifiTxMeasuredHere: Boolean,
+        mobileRxMeasuredHere: Boolean,
+        mobileTxMeasuredHere: Boolean,
+        measuredAppNetByKey: Map<Pair<String, Long>, MeasuredNetFields>
+    ): Map<String, OsNetworkHourBytes> {
+        val rawByPkg = sortedMapOf<String, OsNetworkHourBytes>()
+        val wifiUidComplete = hourNetSnapshot?.hasCompleteWifiUidAttribution == true
+        val mobileUidComplete = hourNetSnapshot?.hasCompleteMobileUidAttribution == true
+
+        fun keepOnlyCompleteTransports(bytes: OsNetworkHourBytes): OsNetworkHourBytes = OsNetworkHourBytes(
+            wifiRxBytes = if (wifiUidComplete) bytes.wifiRxBytes else null,
+            wifiTxBytes = if (wifiUidComplete) bytes.wifiTxBytes else null,
+            mobileRxBytes = if (mobileUidComplete) bytes.mobileRxBytes else null,
+            mobileTxBytes = if (mobileUidComplete) bytes.mobileTxBytes else null
+        )
+
+        fun mergeMissing(primary: OsNetworkHourBytes?, fallback: OsNetworkHourBytes): OsNetworkHourBytes =
+            OsNetworkHourBytes(
+                wifiRxBytes = primary?.wifiRxBytes ?: fallback.wifiRxBytes,
+                wifiTxBytes = primary?.wifiTxBytes ?: fallback.wifiTxBytes,
+                mobileRxBytes = primary?.mobileRxBytes ?: fallback.mobileRxBytes,
+                mobileTxBytes = primary?.mobileTxBytes ?: fallback.mobileTxBytes
+            )
+
+        if (hourNetSnapshot != null) {
+            for ((pkg, bytes) in hourNetSnapshot.byPackage) {
+                if (pkg !in excludePackages) {
+                    val clean = keepOnlyCompleteTransports(bytes)
+                    if (clean.hasAnyValue) rawByPkg[pkg] = clean
+                }
+            }
+            for ((uid, bytes) in hourNetSnapshot.byUid) {
+                val pkg = uidToPkg[uid] ?: continue
+                if (pkg !in excludePackages) {
+                    val clean = keepOnlyCompleteTransports(bytes)
+                    if (clean.hasAnyValue && pkg !in rawByPkg) rawByPkg[pkg] = clean
+                }
+            }
+        }
+        // Individual per-app queries can safely fill transports omitted because a bulk UID
+        // snapshot was incomplete; they do not need to replace already complete UID fields.
+        for ((key, bytes) in osNetworkByAppHour) {
+            if (key.second != hourStart || key.first in excludePackages) continue
+            val merged = mergeMissing(rawByPkg[key.first], bytes)
+            if (merged.hasAnyValue) rawByPkg[key.first] = merged
+        }
+        val filtered = linkedMapOf<String, OsNetworkHourBytes>()
+        for ((pkg, bytes) in rawByPkg) {
+            val appMeasured = measuredAppNetByKey[pkg to hourStart]
+            val wRx = if (wifiRxMeasuredHere || appMeasured?.hasWifiRx == true) null else bytes.wifiRxBytes?.coerceAtLeast(0L)
+            val wTx = if (wifiTxMeasuredHere || appMeasured?.hasWifiTx == true) null else bytes.wifiTxBytes?.coerceAtLeast(0L)
+            val mRx = if (mobileRxMeasuredHere || appMeasured?.hasMobileRx == true) null else bytes.mobileRxBytes?.coerceAtLeast(0L)
+            val mTx = if (mobileTxMeasuredHere || appMeasured?.hasMobileTx == true) null else bytes.mobileTxBytes?.coerceAtLeast(0L)
+            val clean = OsNetworkHourBytes(wRx, wTx, mRx, mTx)
+            if (clean.hasAnyValue) {
+                filtered[pkg] = clean
+            }
+        }
+        return filtered
+    }
+
+    /**
+     * Recovers real OS Wi-Fi and mobile byte counts independently of battery baseline availability.
+     * Battery mAh/J fields stay null.
+     */
+    fun buildOsNetworkOnlyResult(
+        recoveredApps: List<RecoveredHourlyAppScreenEntity>,
+        recoveredDevices: List<RecoveredHourlyDeviceScreenEntity>,
+        osNetworkByAppHour: Map<Pair<String, Long>, OsNetworkHourBytes> = emptyMap(),
+        osNetworkByHour: Map<Long, OsNetworkHourSnapshot> = emptyMap(),
+        packageUids: Map<String, Int> = emptyMap(),
+        measuredWifiRxHours: Set<Long> = emptySet(),
+        measuredWifiTxHours: Set<Long> = emptySet(),
+        measuredMobileRxHours: Set<Long> = emptySet(),
+        measuredMobileTxHours: Set<Long> = emptySet(),
+        measuredAppNetByKey: Map<Pair<String, Long>, MeasuredNetFields> = emptyMap(),
+        nowMs: Long
+    ): EstimationHourResult {
+        val uidToPkg = mutableMapOf<Int, String>()
+        for ((pkg, uid) in packageUids) {
+            if (uid >= 0 && uid !in uidToPkg) uidToPkg[uid] = pkg
+        }
+        val recAppsByHour = recoveredApps.groupBy { it.hourStartEpoch }
+        val recDevByHour = recoveredDevices.associateBy { it.hourStartEpoch }
+        val allHours = (osNetworkByHour.keys + osNetworkByAppHour.keys.map { it.second }).distinct().sorted()
+        val estApps = mutableListOf<EstimatedHourlyAppEntity>()
+        val estDevices = mutableListOf<EstimatedHourlyDeviceEntity>()
+
+        for (hourStart in allHours) {
+            val wifiRxMeasuredHere = hourStart in measuredWifiRxHours
+            val wifiTxMeasuredHere = hourStart in measuredWifiTxHours
+            val mobileRxMeasuredHere = hourStart in measuredMobileRxHours
+            val mobileTxMeasuredHere = hourStart in measuredMobileTxHours
+            if (wifiRxMeasuredHere && wifiTxMeasuredHere && mobileRxMeasuredHere && mobileTxMeasuredHere) continue
+
+            val hourNetSnapshot = osNetworkByHour[hourStart]
+            val hDev = recDevByHour[hourStart]
+            val hApps = recAppsByHour[hourStart].orEmpty()
+            val fallbackSlice = if (hDev == null && hApps.isEmpty()) {
+                TimeAndFormatUtils.splitAcrossLocalHours(hourStart, hourStart + 1L).firstOrNull()
+            } else null
+            val localDate = hDev?.localDate ?: hApps.firstOrNull()?.localDate ?: fallbackSlice?.localDate ?: continue
+            val year = hDev?.year ?: hApps.firstOrNull()?.year ?: fallbackSlice?.year ?: continue
+            val month = hDev?.month ?: hApps.firstOrNull()?.month ?: fallbackSlice?.month ?: continue
+            val day = hDev?.dayOfMonth ?: hApps.firstOrNull()?.dayOfMonth ?: fallbackSlice?.dayOfMonth ?: continue
+            val hourOfDay = hDev?.hourOfDay ?: hApps.firstOrNull()?.hourOfDay ?: fallbackSlice?.hourOfDay ?: continue
+
+            val appCandidates = collectAppNetCandidatesForHour(
+                hourStart = hourStart,
+                hourNetSnapshot = hourNetSnapshot,
+                osNetworkByAppHour = osNetworkByAppHour,
+                uidToPkg = uidToPkg,
+                excludePackages = emptySet(),
+                wifiRxMeasuredHere = wifiRxMeasuredHere,
+                wifiTxMeasuredHere = wifiTxMeasuredHere,
+                mobileRxMeasuredHere = mobileRxMeasuredHere,
+                mobileTxMeasuredHere = mobileTxMeasuredHere,
+                measuredAppNetByKey = measuredAppNetByKey
+            )
+            val recAppByPkg = hApps.associateBy { it.packageName }
+            for ((pkg, netBytes) in appCandidates) {
+                val rec = recAppByPkg[pkg]
+                estApps.add(
+                    EstimatedHourlyAppEntity(
+                        packageName = pkg,
+                        hourStartEpoch = hourStart,
+                        localDate = localDate,
+                        year = year,
+                        month = month,
+                        dayOfMonth = day,
+                        hourOfDay = hourOfDay,
+                        totalForegroundMs = rec?.totalForegroundMs ?: 0L,
+                        onBatteryForegroundMs = rec?.onBatteryForegroundMs ?: 0L,
+                        chargingForegroundMs = rec?.chargingForegroundMs ?: 0L,
+                        sessionCount = rec?.sessionCount ?: 0,
+                        launchCount = rec?.launchCount ?: 0,
+                        attributedMah = null,
+                        attributedEnergyJ = null,
+                        wifiRxBytes = netBytes.wifiRxBytes,
+                        wifiTxBytes = netBytes.wifiTxBytes,
+                        mobileRxBytes = netBytes.mobileRxBytes,
+                        mobileTxBytes = netBytes.mobileTxBytes,
+                        measurementQuality = MeasurementQuality.RECOVERED,
+                        confidence = 1.0,
+                        sourceTier = EstimationSourceTiers.OS_NETWORK_HISTORY,
+                        modelVersion = MODEL_VERSION,
+                        computedAtMs = nowMs
+                    )
+                )
+            }
+
+            val uidDeduped = appCandidates.entries.distinctBy { (pkg, _) ->
+                val uid = packageUids[pkg]
+                if (uid != null && uid >= 0) "uid:$uid" else "pkg:$pkg"
+            }
+            val devWifiRx = if (wifiRxMeasuredHere) null else {
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceWifiTotals }?.deviceWifiRxBytes
+                    ?: uidDeduped.mapNotNull { it.value.wifiRxBytes }.takeIf { it.isNotEmpty() }?.sum()
+            }
+            val devWifiTx = if (wifiTxMeasuredHere) null else {
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceWifiTotals }?.deviceWifiTxBytes
+                    ?: uidDeduped.mapNotNull { it.value.wifiTxBytes }.takeIf { it.isNotEmpty() }?.sum()
+            }
+            val devMobileRx = if (mobileRxMeasuredHere) null else {
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceMobileTotals }?.deviceMobileRxBytes
+                    ?: uidDeduped.mapNotNull { it.value.mobileRxBytes }.takeIf { it.isNotEmpty() }?.sum()
+            }
+            val devMobileTx = if (mobileTxMeasuredHere) null else {
+                hourNetSnapshot?.takeIf { it.hasAuthoritativeDeviceMobileTotals }?.deviceMobileTxBytes
+                    ?: uidDeduped.mapNotNull { it.value.mobileTxBytes }.takeIf { it.isNotEmpty() }?.sum()
+            }
+            if (devWifiRx != null || devWifiTx != null || devMobileRx != null || devMobileTx != null) {
+                estDevices.add(
+                    EstimatedHourlyDeviceEntity(
+                        hourStartEpoch = hourStart,
+                        localDate = localDate,
+                        year = year,
+                        month = month,
+                        dayOfMonth = day,
+                        hourOfDay = hourOfDay,
+                        screenOnMs = hDev?.screenOnMs ?: 0L,
+                        screenOffMs = hDev?.screenOffMs ?: 0L,
+                        wholeDeviceDischargeMah = null,
+                        screenOnDischargeMah = null,
+                        screenOffDischargeMah = null,
+                        appAttributedMah = null,
+                        unallocatedMah = null,
+                        reconciliationAdjustmentMah = null,
+                        totalEnergyJ = null,
+                        screenOffEnergyJ = null,
+                        wifiRxBytes = devWifiRx,
+                        wifiTxBytes = devWifiTx,
+                        mobileRxBytes = devMobileRx,
+                        mobileTxBytes = devMobileTx,
+                        quality = MeasurementQuality.RECOVERED,
+                        confidence = 1.0,
+                        modelVersion = MODEL_VERSION,
+                        computedAtMs = nowMs
+                    )
+                )
+            }
+        }
+        return EstimationHourResult(
+            appRows = estApps,
+            deviceRows = estDevices,
+            tbAppRows = emptyList(),
+            tbDeviceRows = emptyList(),
+            dailyRows = rebuildEstimatedDaily(estApps, estDevices)
         )
     }
 

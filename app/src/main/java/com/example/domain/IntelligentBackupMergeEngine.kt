@@ -14,7 +14,6 @@ import com.example.data.db.ExternalPowerEventEntity
 import com.example.data.db.HourlyAppAggregateEntity
 import com.example.data.db.HourlyDeviceAggregateEntity
 import com.example.data.db.MeasurementQuality
-import com.example.data.db.NetworkTotalsSource
 import com.example.data.db.MonitoringEventEntity
 import com.example.data.db.MonitoringIntervalAppUsageEntity
 import com.example.data.db.MonitoringSampleEntity
@@ -27,6 +26,8 @@ import com.example.data.db.RawScreenSessionEntity
 import com.example.data.db.SessionTypes
 import com.example.data.db.SupremeOnDatabase
 import com.example.data.db.MeasuredCoverageHourEntity
+import com.example.data.db.RecoveredAppCoverageHourEntity
+import com.example.data.db.RecoveredCoverageHourEntity
 import com.example.data.db.RecoveredDailyScreenEntity
 import com.example.data.db.RecoveredHourlyAppScreenEntity
 import com.example.data.db.RecoveredHourlyDeviceScreenEntity
@@ -66,6 +67,8 @@ data class BackupDataset(
     val monitoringSessionAppUsage: List<MonitoringSessionAppUsageEntity> = emptyList(),
     val monitoringIntervalAppUsage: List<MonitoringIntervalAppUsageEntity> = emptyList(),
     val measuredCoverageHours: List<MeasuredCoverageHourEntity> = emptyList(),
+    val recoveredCoverageHours: List<RecoveredCoverageHourEntity> = emptyList(),
+    val recoveredAppCoverageHours: List<RecoveredAppCoverageHourEntity> = emptyList(),
     val recoveredHourlyAppScreen: List<RecoveredHourlyAppScreenEntity> = emptyList(),
     val recoveredHourlyDeviceScreen: List<RecoveredHourlyDeviceScreenEntity> = emptyList(),
     val recoveredDailyScreen: List<RecoveredDailyScreenEntity> = emptyList(),
@@ -178,6 +181,8 @@ data class MergePlan(
     val monitoringSessionAppUsageToInsert: List<MonitoringSessionAppUsageEntity> = emptyList(),
     val monitoringIntervalAppUsageToInsert: List<MonitoringIntervalAppUsageEntity> = emptyList(),
     val measuredCoverageToUpsert: List<MeasuredCoverageHourEntity> = emptyList(),
+    val recoveredCoverageToUpsert: List<RecoveredCoverageHourEntity> = emptyList(),
+    val recoveredAppCoverageToUpsert: List<RecoveredAppCoverageHourEntity> = emptyList(),
     val recoveredHourlyAppToInsert: List<RecoveredHourlyAppScreenEntity> = emptyList(),
     val recoveredHourlyDeviceToInsert: List<RecoveredHourlyDeviceScreenEntity> = emptyList(),
     val recoveredDailyToInsert: List<RecoveredDailyScreenEntity> = emptyList(),
@@ -1063,6 +1068,8 @@ object IntelligentBackupMergeEngine {
                         val copy = inc.copy(id = 0L)
                         hourlyAppToInsert.add(copy)
                         datesWithNewHourly.add(copy.localDate)
+                    } else if (ex.isSealed) {
+                        haDup++
                     } else {
                         val merged = mergeHourlyAppUnion(ex, inc)
                         if (hourlyAppRowsMatch(ex, merged)) {
@@ -1106,13 +1113,17 @@ object IntelligentBackupMergeEngine {
                 continue
             }
 
-            if (isSealedHour(hd.hourStartEpoch)) {
-                val filled = fillNullsHourlyDevice(ex, hd)
-                if (hourlyDevicesMatch(ex, filled)) {
+            if (isSealedHour(hd.hourStartEpoch) || ex.isSealed) {
+                if (ex.isSealed) {
                     hdDup++
                 } else {
-                    hourlyDevToInsert.add(filled)
-                    datesWithNewHourly.add(filled.localDate)
+                    val filled = fillNullsHourlyDevice(ex, hd)
+                    if (hourlyDevicesMatch(ex, filled)) {
+                        hdDup++
+                    } else {
+                        hourlyDevToInsert.add(filled)
+                        datesWithNewHourly.add(filled.localDate)
+                    }
                 }
                 continue
             }
@@ -1823,7 +1834,61 @@ object IntelligentBackupMergeEngine {
             )
         }
 
-        // --- Recovered Screen-Time Tables (preserve RECOVERED provenance; never overwrite existing) ---
+        // --- Recovered Coverage Tables (interval union, never overwrite existing spans) ---
+        val existingRecCovByHour = existing.recoveredCoverageHours.associateBy { it.hourStartEpoch }
+        val recCovToUpsert = mutableListOf<RecoveredCoverageHourEntity>()
+        for (rc in incoming.recoveredCoverageHours) {
+            val ex = existingRecCovByHour[rc.hourStartEpoch]
+            if (ex == null) {
+                recCovToUpsert.add(rc)
+            } else {
+                val mergedOn = TimeIntervalUtils.mergeEncodedHourOffsets(
+                    rc.hourStartEpoch,
+                    ex.recoveredScreenIntervalsCompact,
+                    TimeIntervalUtils.decodeRelativeOffsets(rc.hourStartEpoch, rc.recoveredScreenIntervalsCompact)
+                )
+                val mergedOff = TimeIntervalUtils.mergeEncodedHourOffsets(
+                    rc.hourStartEpoch,
+                    ex.recoveredScreenOffIntervalsCompact,
+                    TimeIntervalUtils.decodeRelativeOffsets(rc.hourStartEpoch, rc.recoveredScreenOffIntervalsCompact)
+                )
+                if (mergedOn != ex.recoveredScreenIntervalsCompact || mergedOff != ex.recoveredScreenOffIntervalsCompact) {
+                    recCovToUpsert.add(
+                        ex.copy(
+                            recoveredScreenIntervalsCompact = mergedOn,
+                            recoveredScreenOffIntervalsCompact = mergedOff,
+                            updatedAtMs = maxOf(ex.updatedAtMs, rc.updatedAtMs)
+                        )
+                    )
+                }
+            }
+        }
+
+        val existingRecAppCovByKey = existing.recoveredAppCoverageHours.associateBy { it.packageName to it.hourStartEpoch }
+        val recAppCovToUpsert = mutableListOf<RecoveredAppCoverageHourEntity>()
+        for (rac in incoming.recoveredAppCoverageHours) {
+            val key = rac.packageName to rac.hourStartEpoch
+            val ex = existingRecAppCovByKey[key]
+            if (ex == null) {
+                recAppCovToUpsert.add(rac)
+            } else {
+                val mergedCompact = TimeIntervalUtils.mergeEncodedHourOffsets(
+                    rac.hourStartEpoch,
+                    ex.recoveredIntervalsCompact,
+                    TimeIntervalUtils.decodeRelativeOffsets(rac.hourStartEpoch, rac.recoveredIntervalsCompact)
+                )
+                if (mergedCompact != ex.recoveredIntervalsCompact) {
+                    recAppCovToUpsert.add(
+                        ex.copy(
+                            recoveredIntervalsCompact = mergedCompact,
+                            updatedAtMs = maxOf(ex.updatedAtMs, rac.updatedAtMs)
+                        )
+                    )
+                }
+            }
+        }
+
+        // --- Recovered Screen-Time Tables (preserve provenance & metrics; never overwrite existing/sealed) ---
         val existingRecAppKeys = existing.recoveredHourlyAppScreen.mapTo(mutableSetOf()) { it.packageName to it.hourStartEpoch }
         val recAppToInsert = mutableListOf<RecoveredHourlyAppScreenEntity>()
         var recAppDup = 0
@@ -1833,7 +1898,7 @@ object IntelligentBackupMergeEngine {
                 recAppDup++
             } else {
                 existingRecAppKeys.add(key)
-                recAppToInsert.add(ra.copy(id = 0L, source = MeasurementQuality.RECOVERED))
+                recAppToInsert.add(ra.copy(id = 0L))
             }
         }
         if (incoming.recoveredHourlyAppScreen.isNotEmpty()) {
@@ -1859,7 +1924,7 @@ object IntelligentBackupMergeEngine {
                 recDevDup++
             } else {
                 existingRecDevHours.add(rd.hourStartEpoch)
-                recDevToInsert.add(rd.copy(source = MeasurementQuality.RECOVERED))
+                recDevToInsert.add(rd)
             }
         }
         if (incoming.recoveredHourlyDeviceScreen.isNotEmpty()) {
@@ -2123,6 +2188,8 @@ object IntelligentBackupMergeEngine {
             monitoringSessionAppUsageToInsert = sessionAppToInsert,
             monitoringIntervalAppUsageToInsert = intervalAppToInsert,
             measuredCoverageToUpsert = coverageToUpsert,
+            recoveredCoverageToUpsert = recCovToUpsert,
+            recoveredAppCoverageToUpsert = recAppCovToUpsert,
             recoveredHourlyAppToInsert = recAppToInsert,
             recoveredHourlyDeviceToInsert = recDevToInsert,
             recoveredDailyToInsert = recDailyToInsert,
@@ -2171,6 +2238,8 @@ object IntelligentBackupMergeEngine {
             monitoringSessionAppUsage = netDao.getAllSessionAppUsageSync(),
             monitoringIntervalAppUsage = netDao.getAllIntervalAppUsageSync(),
             measuredCoverageHours = recDao.getAllCoverageHoursSync(),
+            recoveredCoverageHours = recDao.getAllRecoveredCoverageHoursSync(),
+            recoveredAppCoverageHours = recDao.getAllRecoveredAppCoverageSync(),
             recoveredHourlyAppScreen = recDao.getAllRecoveredHourlyAppsSync(),
             recoveredHourlyDeviceScreen = recDao.getAllRecoveredHourlyDeviceSync(),
             recoveredDailyScreen = recDao.getAllRecoveredDailySync(),
@@ -2289,6 +2358,12 @@ object IntelligentBackupMergeEngine {
             val recDao = db.recoveredScreenDao()
             if (plan.measuredCoverageToUpsert.isNotEmpty()) {
                 recDao.upsertCoverageHours(plan.measuredCoverageToUpsert)
+            }
+            if (plan.recoveredCoverageToUpsert.isNotEmpty()) {
+                recDao.upsertRecoveredCoverageHours(plan.recoveredCoverageToUpsert)
+            }
+            if (plan.recoveredAppCoverageToUpsert.isNotEmpty()) {
+                recDao.upsertRecoveredAppCoverage(plan.recoveredAppCoverageToUpsert)
             }
             if (plan.recoveredHourlyAppToInsert.isNotEmpty()) {
                 recDao.upsertRecoveredHourlyApps(plan.recoveredHourlyAppToInsert.map { it.copy(id = 0L) })
@@ -2428,9 +2503,6 @@ object IntelligentBackupMergeEngine {
             screenOffMs = screenOffMs,
             screenOnMah = null,
             screenOffMah = null,
-            screenOffBoundaryMah = 0.0,
-            screenOffBoundaryDurationMs = 0L,
-            screenOffBoundaryCaptured = false,
             screenOnEnergyJ = breakdown.screenOnAvgW?.let { it * (screenOnMs / 1000.0) },
             screenOffEnergyJ = breakdown.screenOffAvgW?.let { it * (screenOffMs / 1000.0) },
             avgCurrentMa = breakdown.activeCurrentMa,
@@ -2481,8 +2553,7 @@ object IntelligentBackupMergeEngine {
                 isCharging = isCharging,
                 powerSource = parent.powerSource,
                 isScreenOn = pt.screenOn,
-                foregroundPackage = null,
-                excludeMahFromAttribution = pt.excludeMahFromAttribution
+                foregroundPackage = null
             )
         }
         return buildSplitSessionFromRawSamples(parent, subStart, subEnd, syntheticSamples, isCharging).copy(
@@ -2710,33 +2781,17 @@ object IntelligentBackupMergeEngine {
     private fun fillNullsDaily(
         ex: DailyAggregateEntity,
         inc: DailyAggregateEntity
-    ): DailyAggregateEntity {
-        val existingWifi = ex.wifiRxBytes != null || ex.wifiTxBytes != null
-        val existingMobile = ex.mobileRxBytes != null || ex.mobileTxBytes != null
-        val wifiSource = if (existingWifi) ex.wifiNetworkTotalsSource else inc.wifiNetworkTotalsSource
-        val mobileSource = if (existingMobile) ex.mobileNetworkTotalsSource else inc.mobileNetworkTotalsSource
-        val mergedOverallSource = when {
-            wifiSource == NetworkTotalsSource.OS_DEVICE_SUMMARY && mobileSource == NetworkTotalsSource.OS_DEVICE_SUMMARY -> NetworkTotalsSource.OS_DEVICE_SUMMARY
-            wifiSource == NetworkTotalsSource.OS_UID_FALLBACK && mobileSource == NetworkTotalsSource.OS_UID_FALLBACK -> NetworkTotalsSource.OS_UID_FALLBACK
-            NetworkTotalsSource.isOsAuthoritative(wifiSource) || NetworkTotalsSource.isOsAuthoritative(mobileSource) -> NetworkTotalsSource.OS_MIXED_SUMMARY
-            else -> NetworkTotalsSource.HOURLY_ROLLUP
-        }
-        return ex.copy(
-            wholeDeviceDischargeMah = ex.wholeDeviceDischargeMah ?: inc.wholeDeviceDischargeMah,
-            appAttributedMah = ex.appAttributedMah ?: inc.appAttributedMah,
-            screenOffDischargeMah = ex.screenOffDischargeMah ?: inc.screenOffDischargeMah,
-            unallocatedMah = ex.unallocatedMah ?: inc.unallocatedMah,
-            totalEnergyJ = ex.totalEnergyJ ?: inc.totalEnergyJ,
-            wifiRxBytes = ex.wifiRxBytes ?: inc.wifiRxBytes,
-            wifiTxBytes = ex.wifiTxBytes ?: inc.wifiTxBytes,
-            mobileRxBytes = ex.mobileRxBytes ?: inc.mobileRxBytes,
-            mobileTxBytes = ex.mobileTxBytes ?: inc.mobileTxBytes,
-            networkTotalsSource = mergedOverallSource,
-            networkTotalsUpdatedAtMs = if (existingWifi || existingMobile) ex.networkTotalsUpdatedAtMs else inc.networkTotalsUpdatedAtMs,
-            wifiNetworkTotalsSource = wifiSource,
-            mobileNetworkTotalsSource = mobileSource
-        )
-    }
+    ): DailyAggregateEntity = ex.copy(
+        wholeDeviceDischargeMah = ex.wholeDeviceDischargeMah ?: inc.wholeDeviceDischargeMah,
+        appAttributedMah = ex.appAttributedMah ?: inc.appAttributedMah,
+        screenOffDischargeMah = ex.screenOffDischargeMah ?: inc.screenOffDischargeMah,
+        unallocatedMah = ex.unallocatedMah ?: inc.unallocatedMah,
+        totalEnergyJ = ex.totalEnergyJ ?: inc.totalEnergyJ,
+        wifiRxBytes = ex.wifiRxBytes ?: inc.wifiRxBytes,
+        wifiTxBytes = ex.wifiTxBytes ?: inc.wifiTxBytes,
+        mobileRxBytes = ex.mobileRxBytes ?: inc.mobileRxBytes,
+        mobileTxBytes = ex.mobileTxBytes ?: inc.mobileTxBytes
+    )
 
     private fun rebuildHourlyDeviceFromCombinedRaw(
         hourStart: Long,

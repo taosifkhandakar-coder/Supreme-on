@@ -194,7 +194,7 @@ class ScreenTimeDatabaseMigrationTest {
                         hourOfDay = 10,
                         totalForegroundMs = 10_000L,
                         sessionCount = 1,
-                        source = MeasurementQuality.RECOVERED,
+                        measurementQuality = MeasurementQuality.RECOVERED,
                         updatedAtMs = base
                     )
                 )
@@ -209,7 +209,7 @@ class ScreenTimeDatabaseMigrationTest {
                     hourOfDay = 10,
                     screenOnMs = 10_000L,
                     screenOffMs = 0L,
-                    source = MeasurementQuality.RECOVERED,
+                    quality = MeasurementQuality.RECOVERED,
                     updatedAtMs = base
                 )
             )

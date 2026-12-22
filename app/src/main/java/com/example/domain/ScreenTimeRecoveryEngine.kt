@@ -2,9 +2,12 @@ package com.example.domain
 
 import android.os.Build
 import androidx.room.withTransaction
+import com.example.data.db.EstimationSourceTiers
 import com.example.data.db.MeasurementQuality
 import com.example.data.db.MeasuredCoverageHourEntity
 import com.example.data.db.MonitoringEventEntity
+import com.example.data.db.RecoveredAppCoverageHourEntity
+import com.example.data.db.RecoveredCoverageHourEntity
 import com.example.data.db.RecoveredDailyScreenEntity
 import com.example.data.db.RecoveredHourlyAppScreenEntity
 import com.example.data.db.RecoveredHourlyDeviceScreenEntity
@@ -45,13 +48,7 @@ data class RecoveryComputationInput(
     val retainedRawScreenOnSpansByHour: Map<Long, List<TimeSpan>>,
     val windowStartMs: Long,
     val windowEndMs: Long,
-    val nowMs: Long,
-    val existingRecoveredAppSpansByKey: Map<Pair<String, Long>, List<TimeSpan>> = emptyMap(),
-    val existingRecoveredScreenOnSpansByHour: Map<Long, List<TimeSpan>> = emptyMap(),
-    val existingRecoveredScreenOffSpansByHour: Map<Long, List<TimeSpan>> = emptyMap(),
-    val existingRecoveredAppMsByHour: Map<Long, Long> = emptyMap(),
-    val existingRecoveredScreenOnMsByHour: Map<Long, Long> = emptyMap(),
-    val existingRecoveredScreenOffMsByHour: Map<Long, Long> = emptyMap()
+    val nowMs: Long
 )
 
 data class RecoveryComputationOutput(
@@ -61,9 +58,9 @@ data class RecoveryComputationOutput(
     val touchedDates: Set<String>,
     val totalRecoveredAppMs: Long,
     val totalRecoveredDeviceScreenOnMs: Long,
-    val recoveredAppIntervalsByKey: Map<Pair<String, Long>, List<TimeSpan>> = emptyMap(),
-    val recoveredScreenOnIntervalsByHour: Map<Long, List<TimeSpan>> = emptyMap(),
-    val recoveredScreenOffIntervalsByHour: Map<Long, List<TimeSpan>> = emptyMap()
+    val appSpansByKey: Map<Pair<String, Long>, List<TimeSpan>> = emptyMap(),
+    val screenOnSpansByHour: Map<Long, List<TimeSpan>> = emptyMap(),
+    val screenOffSpansByHour: Map<Long, List<TimeSpan>> = emptyMap()
 )
 
 data class MergedRecoveryResult(
@@ -76,7 +73,11 @@ data class MergedRecoveryResult(
     val newlyAddedAppMs: Long,
     val totalStoredDeviceScreenOnMs: Long,
     val totalStoredAppMs: Long,
-    val hoursUpdatedCount: Int
+    val hoursUpdatedCount: Int,
+    val appCoverageToUpsert: List<RecoveredAppCoverageHourEntity> = emptyList(),
+    val appCoverageKeysToDelete: List<Pair<String, Long>> = emptyList(),
+    val deviceCoverageToUpsert: List<RecoveredCoverageHourEntity> = emptyList(),
+    val deviceCoverageHoursToDelete: List<Long> = emptyList()
 )
 
 /**
@@ -98,22 +99,6 @@ object ScreenTimeRecoveryCalculator {
     fun compute(input: RecoveryComputationInput): RecoveryComputationOutput {
         val timeline = input.timeline
         val nowMs = input.nowMs
-        // If Android still exposes history from before this hour, a fresh scan is authoritative.
-        // Otherwise this is an incremental/partial scan and must subtract previously recovered H intervals.
-        fun isAuthoritativeHour(hourStart: Long): Boolean =
-            timeline.earliestEventMs?.let { it <= hourStart } == true
-
-        fun takeDurationFromSpans(spans: List<TimeSpan>, durationMs: Long): List<TimeSpan> {
-            var remaining = durationMs.coerceAtLeast(0L)
-            val out = mutableListOf<TimeSpan>()
-            for (span in TimeIntervalUtils.mergeSpans(spans)) {
-                if (remaining <= 0L) break
-                val take = minOf(span.durationMs, remaining)
-                if (take > 0L) out.add(TimeSpan(span.startMs, span.startMs + take))
-                remaining -= take
-            }
-            return out
-        }
 
         // Build per-hour covered device screen-on & app spans (ledger union retained raw)
         fun coveredScreenSpansForHour(hourStart: Long): List<TimeSpan> {
@@ -134,12 +119,11 @@ object ScreenTimeRecoveryCalculator {
 
         // Collect recovered device screen-on/off intervals split by hour
         val missingScreenOnSpansByHour = mutableMapOf<Long, MutableList<TimeSpan>>()
+        val missingScreenOffSpansByHour = mutableMapOf<Long, MutableList<TimeSpan>>()
         val osScreenOnSpansByHour = mutableMapOf<Long, MutableList<TimeSpan>>()
         val recoveredScreenOnMsByHour = mutableMapOf<Long, Long>()
         val osScreenOnMsByHour = mutableMapOf<Long, Long>()
         val recoveredScreenOffMsByHour = mutableMapOf<Long, Long>()
-        val recoveredScreenOnSpansByHour = mutableMapOf<Long, MutableList<TimeSpan>>()
-        val recoveredScreenOffSpansByHour = mutableMapOf<Long, MutableList<TimeSpan>>()
         val hourMeta = mutableMapOf<Long, HourSlice>()
         val touchedHours = mutableSetOf<Long>()
         val touchedDates = mutableSetOf<String>()
@@ -177,31 +161,30 @@ object ScreenTimeRecoveryCalculator {
                 )
                 osScreenOnMsByHour[hourStart] = reconciled.osScreenOnMs
 
-                val authoritativeHour = isAuthoritativeHour(hourStart)
-                val priorRecoveredOn = if (authoritativeHour) emptyList() else
-                    input.existingRecoveredScreenOnSpansByHour[hourStart].orEmpty()
-                val screenGaps = if (hasKnownMeasuredIntervals) {
-                    TimeIntervalUtils.subtractSpansFromList(mergedOsSpans, measuredSpans)
-                } else {
-                    // Legacy duration-only hour: retain the existing fallback, but also avoid
-                    // assigning screen intervals already represented by recovered H coverage.
+                if (hasKnownMeasuredIntervals) {
+                    val gaps = TimeIntervalUtils.subtractSpansFromList(mergedOsSpans, measuredSpans)
+                        .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                    if (gaps.isNotEmpty()) {
+                        missingScreenOnSpansByHour[hourStart] = gaps.toMutableList()
+                    }
+                } else if (reconciled.recoveredOnMs >= MIN_RECOVERED_GAP_MS) {
+                    // Legacy duration-only hour: subtract any known measured app spans so already-measured
+                    // app intervals are never re-recovered. Only fall back to mergedOsSpans when no measured
+                    // app spans exist (duration budget is still strictly capped by reconciled.recoveredOnMs).
                     val knownAppSpans = coveredAppSpansForHour(hourStart)
-                    if (knownAppSpans.isNotEmpty()) {
+                    val remaining = if (knownAppSpans.isNotEmpty()) {
                         TimeIntervalUtils.subtractSpansFromList(mergedOsSpans, knownAppSpans)
-                    } else mergedOsSpans
+                            .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                    } else {
+                        mergedOsSpans
+                    }
+                    if (remaining.isNotEmpty()) {
+                        missingScreenOnSpansByHour[hourStart] = remaining.toMutableList()
+                    }
                 }
-                val uncoveredScreenGaps = TimeIntervalUtils.subtractSpansFromList(screenGaps, priorRecoveredOn)
-                    .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
-                val allowedNewOnMs = if (hasKnownMeasuredIntervals) {
-                    TimeIntervalUtils.totalDurationMs(uncoveredScreenGaps)
-                } else {
-                    minOf(TimeIntervalUtils.totalDurationMs(uncoveredScreenGaps), reconciled.recoveredOnMs)
-                }
-                val newScreenGaps = takeDurationFromSpans(uncoveredScreenGaps, allowedNewOnMs)
-                if (newScreenGaps.isNotEmpty()) {
-                    missingScreenOnSpansByHour[hourStart] = newScreenGaps.toMutableList()
-                    recoveredScreenOnSpansByHour[hourStart] = newScreenGaps.toMutableList()
-                    recoveredScreenOnMsByHour[hourStart] = TimeIntervalUtils.totalDurationMs(newScreenGaps)
+
+                if (reconciled.recoveredOnMs >= MIN_RECOVERED_GAP_MS) {
+                    recoveredScreenOnMsByHour[hourStart] = reconciled.recoveredOnMs
                 }
             }
 
@@ -217,22 +200,12 @@ object ScreenTimeRecoveryCalculator {
                     val measuredOff = input.measuredDeviceScreenOffHours[slice.hourStartEpoch] ?: 0L
                     val recOn = recoveredScreenOnMsByHour[slice.hourStartEpoch] ?: 0L
                     val existingOff = recoveredScreenOffMsByHour[slice.hourStartEpoch] ?: 0L
-                    val priorOnSpans = if (isAuthoritativeHour(slice.hourStartEpoch)) emptyList() else
-                        input.existingRecoveredScreenOnSpansByHour[slice.hourStartEpoch].orEmpty()
-                    val priorOffSpans = if (isAuthoritativeHour(slice.hourStartEpoch)) emptyList() else
-                        input.existingRecoveredScreenOffSpansByHour[slice.hourStartEpoch].orEmpty()
-                    val candidateOff = if (isAuthoritativeHour(slice.hourStartEpoch)) listOf(TimeSpan(slice.startMs, slice.endMs))
-                        else TimeIntervalUtils.subtractSpans(TimeSpan(slice.startMs, slice.endMs), priorOffSpans)
-                    val priorOnMs = if (isAuthoritativeHour(slice.hourStartEpoch)) 0L else
-                        input.existingRecoveredScreenOnMsByHour[slice.hourStartEpoch] ?: TimeIntervalUtils.totalDurationMs(priorOnSpans)
-                    val priorOffMs = if (isAuthoritativeHour(slice.hourStartEpoch)) 0L else
-                        input.existingRecoveredScreenOffMsByHour[slice.hourStartEpoch] ?: TimeIntervalUtils.totalDurationMs(priorOffSpans)
-                    val budget = (hLen - measuredOn - measuredOff - priorOnMs - priorOffMs - recOn - existingOff).coerceAtLeast(0L)
-                    val acceptedOff = takeDurationFromSpans(candidateOff, budget)
-                    if (TimeIntervalUtils.totalDurationMs(acceptedOff) >= MIN_RECOVERED_GAP_MS) {
-                        val acceptedMs = TimeIntervalUtils.totalDurationMs(acceptedOff)
-                        recoveredScreenOffMsByHour[slice.hourStartEpoch] = existingOff + acceptedMs
-                        recoveredScreenOffSpansByHour.getOrPut(slice.hourStartEpoch) { mutableListOf() }.addAll(acceptedOff)
+                    val budget = (hLen - measuredOn - measuredOff - recOn - existingOff).coerceAtLeast(0L)
+                    if (budget >= MIN_RECOVERED_GAP_MS) {
+                        val add = min(slice.durationMs, budget)
+                        recoveredScreenOffMsByHour[slice.hourStartEpoch] = existingOff + add
+                        missingScreenOffSpansByHour.getOrPut(slice.hourStartEpoch) { mutableListOf() }
+                            .add(TimeSpan(slice.startMs, slice.startMs + add))
                         touchedHours.add(slice.hourStartEpoch)
                         touchedDates.add(slice.localDate)
                     }
@@ -253,11 +226,6 @@ object ScreenTimeRecoveryCalculator {
                 }
             }
         }
-        for ((hourStart, spans) in input.existingRecoveredScreenOffSpansByHour) {
-            if (!isAuthoritativeHour(hourStart)) {
-                screenOffSpansByHour.getOrPut(hourStart) { mutableListOf() }.addAll(spans)
-            }
-        }
 
         // Collect recovered per-app foreground intervals independently of whether device screen-on was already measured.
         // Only exclude already-measured app spans and explicitly confirmed screen-off spans.
@@ -268,25 +236,12 @@ object ScreenTimeRecoveryCalculator {
         )
 
         val appAccumByHour = mutableMapOf<Long, MutableMap<String, AppHourAccum>>()
-        val appSessionAlreadyRecovered = mutableMapOf<String, MutableList<TimeSpan>>()
-        input.existingRecoveredAppSpansByKey.forEach { (key, spans) ->
-            appSessionAlreadyRecovered.getOrPut(key.first) { mutableListOf() }.addAll(spans)
-        }
         for (iv in timeline.appIntervals) {
             val clampedStart = maxOf(iv.startTime, input.windowStartMs)
             val clampedEnd = minOf(iv.endTime, input.windowEndMs)
             if (clampedEnd - clampedStart < MIN_RECOVERED_GAP_MS) continue
 
             val slices = TimeAndFormatUtils.splitAcrossLocalHours(clampedStart, clampedEnd)
-            // A recovered tail of a session that already overlaps measured M is not a new session.
-            // This is especially important when a session crosses an hour boundary and only its
-            // later portion is missing from the measured ledger.
-            val sessionAlreadyRepresentedByMeasured = slices.any { slice ->
-                TimeIntervalUtils.intersectSpan(
-                    TimeSpan(clampedStart, clampedEnd),
-                    coveredAppSpansForHour(slice.hourStartEpoch)
-                ).isNotEmpty()
-            }
             var countedInAnyHour = false
             for (slice in slices) {
                 val h = slice.hourStartEpoch
@@ -300,27 +255,20 @@ object ScreenTimeRecoveryCalculator {
                     measuredAppSpans
                 )
                 val offSpans = screenOffSpansByHour[h].orEmpty()
-                val afterScreenOff = if (offSpans.isNotEmpty()) {
+                val eligibleSpans = if (offSpans.isNotEmpty()) {
                     TimeIntervalUtils.subtractSpansFromList(baseAfterAppLedger, offSpans)
-                } else baseAfterAppLedger
-                val priorRecovered = if (isAuthoritativeHour(h)) emptyList() else
-                    input.existingRecoveredAppSpansByKey[iv.packageName to h].orEmpty()
-                val eligibleSpans = TimeIntervalUtils.subtractSpansFromList(afterScreenOff, priorRecovered)
+                } else {
+                    baseAfterAppLedger
+                }
+
                 val dur = TimeIntervalUtils.totalDurationMs(eligibleSpans)
                 if (dur >= MIN_RECOVERED_GAP_MS) {
                     val pkgMap = appAccumByHour.getOrPut(h) { mutableMapOf() }
                     val acc = pkgMap.getOrPut(iv.packageName) { AppHourAccum() }
                     acc.ms += dur
-                    acc.spans.addAll(eligibleSpans)
+                    acc.spans.addAll(eligibleSpans.filter { it.durationMs >= MIN_RECOVERED_GAP_MS })
                     if (!countedInAnyHour) {
-                        val priorSessionSpans = appSessionAlreadyRecovered[iv.packageName].orEmpty()
-                        val sameRecoveredSession = priorSessionSpans.any { prior ->
-                            val belongsToEarlierHour = prior.startMs < h ||
-                                prior.endMs > h + ScreenTimeReconciler.hourLengthMs(h)
-                            prior.endMs >= clampedStart && prior.startMs <= clampedEnd &&
-                                (!isAuthoritativeHour(h) || belongsToEarlierHour)
-                        }
-                        if (!sessionAlreadyRepresentedByMeasured && !sameRecoveredSession) acc.sessions += 1
+                        acc.sessions += 1
                         countedInAnyHour = true
                     }
                 }
@@ -330,7 +278,7 @@ object ScreenTimeRecoveryCalculator {
         // Enforce I1/I3 per-hour using the full effective screen-on ceiling (measured + recovered, or OS ceiling),
         // allowing app attribution recovery inside already-measured device screen-on hours.
         val appRows = mutableListOf<RecoveredHourlyAppScreenEntity>()
-        val recoveredAppIntervalsByKey = mutableMapOf<Pair<String, Long>, List<TimeSpan>>()
+        val appSpansOut = mutableMapOf<Pair<String, Long>, List<TimeSpan>>()
         var totalRecAppMs = 0L
         for ((hourStart, pkgMap) in appAccumByHour) {
             val meta = hourMeta[hourStart] ?: continue
@@ -338,20 +286,14 @@ object ScreenTimeRecoveryCalculator {
             val measuredAppSum = input.measuredAppHours[hourStart] ?: 0L
             val measuredDevOn = input.measuredDeviceScreenOnHours[hourStart] ?: 0L
             val recDevOn = recoveredScreenOnMsByHour[hourStart] ?: 0L
-            val priorRecDevOn = if (isAuthoritativeHour(hourStart)) 0L else
-                input.existingRecoveredScreenOnMsByHour[hourStart] ?: 0L
-            val priorRecAppMs = if (isAuthoritativeHour(hourStart)) 0L else
-                input.existingRecoveredAppMsByHour[hourStart] ?: 0L
             val osCeil = osScreenOnMsByHour[hourStart] ?: 0L
             val effectiveFullScreenOn = when {
-                osCeil > 0L -> maxOf(measuredDevOn + priorRecDevOn + recDevOn, osCeil).coerceIn(0L, hLen)
-                measuredDevOn > 0L || priorRecDevOn > 0L || recDevOn > 0L ->
-                    (measuredDevOn + priorRecDevOn + recDevOn).coerceIn(0L, hLen)
+                osCeil > 0L -> maxOf(measuredDevOn + recDevOn, osCeil).coerceIn(0L, hLen)
+                measuredDevOn > 0L || recDevOn > 0L -> (measuredDevOn + recDevOn).coerceIn(0L, hLen)
                 else -> hLen
             }
-            val alreadyAttributedAppMs = measuredAppSum + priorRecAppMs
-            val maxAllowedRecovered = (effectiveFullScreenOn - alreadyAttributedAppMs)
-                .coerceIn(0L, (hLen - alreadyAttributedAppMs).coerceAtLeast(0L))
+            val maxAllowedRecovered = (effectiveFullScreenOn - measuredAppSum)
+                .coerceIn(0L, (hLen - measuredAppSum).coerceAtLeast(0L))
             if (maxAllowedRecovered < MIN_RECOVERED_GAP_MS) continue
 
             val rawDurations = pkgMap.mapValues { it.value.ms }
@@ -360,8 +302,11 @@ object ScreenTimeRecoveryCalculator {
             for ((pkg, finalMs) in scaled.appDurationsMs) {
                 if (finalMs < MIN_RECOVERED_GAP_MS) continue
                 val acc = pkgMap[pkg] ?: continue
-                val acceptedSpans = takeDurationFromSpans(acc.spans, finalMs)
-                recoveredAppIntervalsByKey[pkg to hourStart] = acceptedSpans
+                val mergedPkgSpans = TimeIntervalUtils.mergeSpans(acc.spans)
+                    .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                if (mergedPkgSpans.isNotEmpty()) {
+                    appSpansOut[pkg to hourStart] = mergedPkgSpans
+                }
                 totalRecAppMs += finalMs
                 appRows.add(
                     RecoveredHourlyAppScreenEntity(
@@ -373,10 +318,9 @@ object ScreenTimeRecoveryCalculator {
                         dayOfMonth = meta.dayOfMonth,
                         hourOfDay = meta.hourOfDay,
                         totalForegroundMs = finalMs,
-                        sessionCount = acc.sessions,
-                        source = MeasurementQuality.RECOVERED,
-                        updatedAtMs = nowMs,
-                        foregroundIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(hourStart, acceptedSpans)
+                        sessionCount = acc.sessions.coerceAtLeast(1),
+                        measurementQuality = MeasurementQuality.RECOVERED,
+                        updatedAtMs = nowMs
                     )
                 )
             }
@@ -394,13 +338,6 @@ object ScreenTimeRecoveryCalculator {
             val measuredOff = input.measuredDeviceScreenOffHours[hourStart] ?: 0L
             val recAppSumForHour = appRows.filter { it.hourStartEpoch == hourStart }.sumOf { it.totalForegroundMs }
             val osCeiling = osScreenOnMsByHour[hourStart] ?: 0L
-            val appSpansForHour = appRows.filter { it.hourStartEpoch == hourStart }
-                .flatMap { recoveredAppIntervalsByKey[it.packageName to hourStart].orEmpty() }
-            val newOnSpans = if (timeline.sawDeviceScreenEvents) {
-                recoveredScreenOnSpansByHour[hourStart].orEmpty()
-            } else {
-                TimeIntervalUtils.mergeSpans(appSpansForHour)
-            }
             val rawRecOn = if (timeline.sawDeviceScreenEvents) {
                 recoveredScreenOnMsByHour[hourStart] ?: 0L
             } else {
@@ -422,11 +359,9 @@ object ScreenTimeRecoveryCalculator {
                     hourOfDay = meta.hourOfDay,
                     screenOnMs = recOn,
                     screenOffMs = recOff,
-                    source = MeasurementQuality.RECOVERED,
+                    quality = MeasurementQuality.RECOVERED,
                     updatedAtMs = nowMs,
-                    osScreenOnMs = osCeiling,
-                    screenOnIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(hourStart, takeDurationFromSpans(newOnSpans, rawRecOn)),
-                    screenOffIntervalsCompact = TimeIntervalUtils.encodeRelativeOffsets(hourStart, recoveredScreenOffSpansByHour[hourStart].orEmpty())
+                    osScreenOnMs = osCeiling
                 )
             )
         }
@@ -438,9 +373,9 @@ object ScreenTimeRecoveryCalculator {
             touchedDates = touchedDates,
             totalRecoveredAppMs = totalRecAppMs,
             totalRecoveredDeviceScreenOnMs = totalRecDevOnMs,
-            recoveredAppIntervalsByKey = recoveredAppIntervalsByKey,
-            recoveredScreenOnIntervalsByHour = recoveredScreenOnSpansByHour.mapValues { TimeIntervalUtils.mergeSpans(it.value) },
-            recoveredScreenOffIntervalsByHour = recoveredScreenOffSpansByHour.mapValues { TimeIntervalUtils.mergeSpans(it.value) }
+            appSpansByKey = appSpansOut,
+            screenOnSpansByHour = missingScreenOnSpansByHour.mapValues { TimeIntervalUtils.mergeSpans(it.value) },
+            screenOffSpansByHour = missingScreenOffSpansByHour.mapValues { TimeIntervalUtils.mergeSpans(it.value) }
         )
     }
 
@@ -450,8 +385,8 @@ object ScreenTimeRecoveryCalculator {
      * 2) permanently stored recovered hourly aggregations (never wiped when OS buffers expire).
      *
      * Rules:
-     * - Uses persisted recovered interval coverage for true interval-union semantics on partial scans.
-     * - Legacy rows without interval provenance retain conservative max() semantics until an authoritative scan.
+     * - Uses per-hour union semantics (`max(existing, fresh)`) so re-scanning the same gap is
+     *   100% idempotent and never double-counts already-recovered minutes.
      * - Preserves permanently saved recovered rows when Android UsageEvents drops older days.
      * - Shrinks or removes a recovered row ONLY if new measured data later fills that hour.
      */
@@ -464,32 +399,30 @@ object ScreenTimeRecoveryCalculator {
         measuredDeviceScreenOffHours: Map<Long, Long>,
         sawDeviceScreenEvents: Boolean,
         nowMs: Long,
-        authoritativeFreshHours: Set<Long> = emptySet()
+        authoritativeFreshHours: Set<Long> = emptySet(),
+        existingAppSpans: Map<Pair<String, Long>, List<TimeSpan>> = emptyMap(),
+        existingScreenOnSpans: Map<Long, List<TimeSpan>> = emptyMap(),
+        existingScreenOffSpans: Map<Long, List<TimeSpan>> = emptyMap(),
+        measuredAppSpansByHour: Map<Long, List<TimeSpan>> = emptyMap(),
+        measuredScreenOnSpansByHour: Map<Long, List<TimeSpan>> = emptyMap()
     ): MergedRecoveryResult {
-        fun takeIntervals(spans: List<TimeSpan>, maxDurationMs: Long): List<TimeSpan> {
-            var remaining = maxDurationMs.coerceAtLeast(0L)
-            val selected = mutableListOf<TimeSpan>()
-            for (span in TimeIntervalUtils.mergeSpans(spans)) {
-                if (remaining <= 0L) break
-                val duration = minOf(span.durationMs, remaining)
-                if (duration > 0L) selected += TimeSpan(span.startMs, span.startMs + duration)
-                remaining -= duration
-            }
-            return selected
-        }
-
         val freshAppsByHour = fresh.hourlyAppRows.groupBy { it.hourStartEpoch }
         val existingAppsByHour = existingApps.groupBy { it.hourStartEpoch }
         val freshDevByHour = fresh.hourlyDeviceRows.associateBy { it.hourStartEpoch }
         val existingDevByHour = existingDevices.associateBy { it.hourStartEpoch }
 
         val allHours = (freshAppsByHour.keys + existingAppsByHour.keys +
-            freshDevByHour.keys + existingDevByHour.keys).sorted()
+            freshDevByHour.keys + existingDevByHour.keys +
+            existingScreenOnSpans.keys + fresh.screenOnSpansByHour.keys).sorted()
 
         val appUpserts = mutableListOf<RecoveredHourlyAppScreenEntity>()
         val appIdsToDelete = mutableListOf<Long>()
         val devUpserts = mutableListOf<RecoveredHourlyDeviceScreenEntity>()
         val devHoursToDelete = mutableListOf<Long>()
+        val appCovUpserts = mutableListOf<RecoveredAppCoverageHourEntity>()
+        val appCovDeletes = mutableListOf<Pair<String, Long>>()
+        val devCovUpserts = mutableListOf<RecoveredCoverageHourEntity>()
+        val devCovDeletes = mutableListOf<Long>()
         val touchedDates = mutableSetOf<String>()
         val updatedHours = mutableSetOf<Long>()
 
@@ -503,9 +436,8 @@ object ScreenTimeRecoveryCalculator {
             val measuredOn = measuredDeviceScreenOnHours[h] ?: 0L
             val measuredOff = measuredDeviceScreenOffHours[h] ?: 0L
             val measuredAppSum = measuredAppHours[h] ?: 0L
-            // When the OS UsageEvents buffer still contains events for this hour, fresh scan is authoritative
-            // so stale over-recovered rows shrink cleanly after coverage ledger fixes.
-            // Expired hours (absent from authoritativeFreshHours) strictly preserve historical max(existing, fresh).
+            val measuredAppSpans = measuredAppSpansByHour[h].orEmpty()
+            val measuredScrSpans = measuredScreenOnSpansByHour[h].orEmpty()
             val isAuthoritativeHour = h in authoritativeFreshHours
 
             val existingDev = existingDevByHour[h]
@@ -513,83 +445,125 @@ object ScreenTimeRecoveryCalculator {
             val existingHourApps = existingAppsByHour[h].orEmpty().associateBy { it.packageName }
             val freshHourApps = freshAppsByHour[h].orEmpty().associateBy { it.packageName }
 
+            // Sealed device hours are permanently immutable.
+            val devIsSealed = existingDev?.isSealed == true
+
+            val exScrOnSpans = existingScreenOnSpans[h].orEmpty()
+            val frScrOnSpans = fresh.screenOnSpansByHour[h].orEmpty()
+            val hasScrOnIntervals = exScrOnSpans.isNotEmpty() || frScrOnSpans.isNotEmpty()
+            val mergedScrOnSpans = if (hasScrOnIntervals) {
+                val baseUnion = if (isAuthoritativeHour && frScrOnSpans.isNotEmpty() && exScrOnSpans.isEmpty()) {
+                    TimeIntervalUtils.mergeSpans(frScrOnSpans)
+                } else {
+                    TimeIntervalUtils.mergeSpans(exScrOnSpans + frScrOnSpans)
+                }
+                if (measuredScrSpans.isNotEmpty()) {
+                    TimeIntervalUtils.subtractSpansFromList(baseUnion, measuredScrSpans)
+                        .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                } else {
+                    baseUnion.filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                }
+            } else emptyList()
+
+            val exScrOffSpans = existingScreenOffSpans[h].orEmpty()
+            val frScrOffSpans = fresh.screenOffSpansByHour[h].orEmpty()
+            val hasScrOffIntervals = exScrOffSpans.isNotEmpty() || frScrOffSpans.isNotEmpty()
+            val mergedScrOffSpans = if (hasScrOffIntervals) {
+                TimeIntervalUtils.mergeSpans(exScrOffSpans + frScrOffSpans)
+                    .filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+            } else emptyList()
+
             val mergedOsCeiling = if (isAuthoritativeHour) {
-                freshDev?.osScreenOnMs ?: 0L
+                maxOf(freshDev?.osScreenOnMs ?: 0L, TimeIntervalUtils.totalDurationMs(mergedScrOnSpans) + measuredOn)
+                    .coerceAtMost(hLen)
             } else {
                 maxOf(existingDev?.osScreenOnMs ?: 0L, freshDev?.osScreenOnMs ?: 0L)
             }
-            val deviceHasKnownOnCoverage = existingDev == null || existingDev.screenOnMs <= 0L ||
-                existingDev.screenOnIntervalsCompact != null
-            val deviceHasKnownOffCoverage = existingDev == null || existingDev.screenOffMs <= 0L ||
-                existingDev.screenOffIntervalsCompact != null
-            val rawRecOn = if (isAuthoritativeHour) {
-                freshDev?.screenOnMs ?: 0L
-            } else if (deviceHasKnownOnCoverage) {
-                (existingDev?.screenOnMs ?: 0L) + (freshDev?.screenOnMs ?: 0L)
-            } else {
-                maxOf(existingDev?.screenOnMs ?: 0L, freshDev?.screenOnMs ?: 0L)
+            val rawRecOn = when {
+                hasScrOnIntervals && !isAuthoritativeHour -> TimeIntervalUtils.totalDurationMs(mergedScrOnSpans)
+                hasScrOnIntervals && isAuthoritativeHour -> maxOf(
+                    freshDev?.screenOnMs ?: 0L,
+                    TimeIntervalUtils.totalDurationMs(mergedScrOnSpans)
+                )
+                isAuthoritativeHour -> freshDev?.screenOnMs ?: 0L
+                else -> maxOf(existingDev?.screenOnMs ?: 0L, freshDev?.screenOnMs ?: 0L)
             }
             val clampedRecOn = rawRecOn.coerceIn(0L, (hLen - measuredOn).coerceAtLeast(0L))
-            val rawRecOff = if (isAuthoritativeHour) {
-                freshDev?.screenOffMs ?: 0L
-            } else if (deviceHasKnownOffCoverage) {
-                (existingDev?.screenOffMs ?: 0L) + (freshDev?.screenOffMs ?: 0L)
-            } else {
-                maxOf(existingDev?.screenOffMs ?: 0L, freshDev?.screenOffMs ?: 0L)
+            val rawRecOff = when {
+                hasScrOffIntervals && !isAuthoritativeHour -> TimeIntervalUtils.totalDurationMs(mergedScrOffSpans)
+                isAuthoritativeHour -> freshDev?.screenOffMs ?: 0L
+                else -> maxOf(existingDev?.screenOffMs ?: 0L, freshDev?.screenOffMs ?: 0L)
             }
             val clampedRecOff = rawRecOff.coerceIn(0L, (hLen - measuredOn - measuredOff - clampedRecOn).coerceAtLeast(0L))
 
             val allPkgs = (existingHourApps.keys + freshHourApps.keys).sorted()
             val mergedRawDurations = mutableMapOf<String, Long>()
             val mergedSessions = mutableMapOf<String, Int>()
+            val mergedAppSpansMap = mutableMapOf<String, List<TimeSpan>>()
             val metaByPkg = mutableMapOf<String, RecoveredHourlyAppScreenEntity>()
             for (pkg in allPkgs) {
                 val ex = existingHourApps[pkg]
                 val fr = freshHourApps[pkg]
-                // A network-only row with zero screen time has known-empty interval coverage;
-                // do not treat its null compact field as a legacy unknown screen aggregate.
-                val appHasKnownCoverage = ex == null || ex.totalForegroundMs <= 0L ||
-                    ex.foregroundIntervalsCompact != null
-                val existingSpans = ex?.foregroundIntervalsCompact?.let {
-                    TimeIntervalUtils.decodeRelativeOffsets(h, it)
-                }.orEmpty()
-                val freshSpans = fr?.foregroundIntervalsCompact?.let {
-                    TimeIntervalUtils.decodeRelativeOffsets(h, it)
-                }.orEmpty()
-                val hasExactUnion = fr?.foregroundIntervalsCompact != null && appHasKnownCoverage
-                val dur = if (isAuthoritativeHour) {
-                    fr?.totalForegroundMs ?: 0L
-                } else if (hasExactUnion) {
-                    TimeIntervalUtils.totalDurationMs(existingSpans + freshSpans)
-                } else if (appHasKnownCoverage && fr == null) {
-                    ex?.totalForegroundMs ?: 0L
-                } else if (appHasKnownCoverage && ex == null) {
-                    fr?.totalForegroundMs ?: 0L
-                } else {
-                    maxOf(ex?.totalForegroundMs ?: 0L, fr?.totalForegroundMs ?: 0L)
+                // Never modify or delete sealed recovered app rows
+                if (ex?.isSealed == true) {
+                    mergedRawDurations[pkg] = ex.totalForegroundMs
+                    mergedSessions[pkg] = ex.sessionCount
+                    metaByPkg[pkg] = ex
+                    continue
                 }
+                val hasExNetBytes = ex != null && (
+                    ex.wifiRxBytes != null || ex.wifiTxBytes != null ||
+                        ex.mobileRxBytes != null || ex.mobileTxBytes != null
+                    )
+                val exSpans = existingAppSpans[pkg to h].orEmpty()
+                val frSpans = fresh.appSpansByKey[pkg to h].orEmpty()
+                val hasIntervalData = exSpans.isNotEmpty() || frSpans.isNotEmpty()
+                val netPkgSpans = if (hasIntervalData) {
+                    val unionSpans = TimeIntervalUtils.mergeSpans(exSpans + frSpans)
+                    val afterMeasured = if (measuredAppSpans.isNotEmpty()) {
+                        TimeIntervalUtils.subtractSpansFromList(unionSpans, measuredAppSpans)
+                    } else unionSpans
+                    afterMeasured.filter { it.durationMs >= MIN_RECOVERED_GAP_MS }
+                } else emptyList()
+
+                val dur = when {
+                    hasIntervalData -> TimeIntervalUtils.totalDurationMs(netPkgSpans)
+                    isAuthoritativeHour -> fr?.totalForegroundMs ?: 0L
+                    else -> maxOf(ex?.totalForegroundMs ?: 0L, fr?.totalForegroundMs ?: 0L)
+                }
+
                 if (dur >= MIN_RECOVERED_GAP_MS) {
                     mergedRawDurations[pkg] = dur
-                    mergedSessions[pkg] = if (isAuthoritativeHour) {
-                        (fr?.sessionCount ?: 0).coerceAtLeast(0)
-                    } else if (appHasKnownCoverage) {
-                        (ex?.sessionCount ?: 0) + (fr?.sessionCount ?: 0)
+                    if (hasIntervalData) {
+                        mergedAppSpansMap[pkg] = netPkgSpans
+                        mergedSessions[pkg] = maxOf(
+                            netPkgSpans.size,
+                            if (exSpans.isEmpty()) ex?.sessionCount ?: 0 else 0,
+                            if (frSpans.isEmpty()) fr?.sessionCount ?: 0 else 0
+                        ).coerceAtLeast(1)
                     } else {
-                        maxOf(ex?.sessionCount ?: 0, fr?.sessionCount ?: 0)
+                        mergedSessions[pkg] = if (isAuthoritativeHour) {
+                            (fr?.sessionCount ?: 1).coerceAtLeast(1)
+                        } else {
+                            maxOf(ex?.sessionCount ?: 0, fr?.sessionCount ?: 0).coerceAtLeast(1)
+                        }
                     }
                     metaByPkg[pkg] = fr ?: ex!!
-                } else if (ex != null && ex.id != 0L && !ex.hasRecoveredSidecarMetrics()) {
-                    // Network-only H rows intentionally have zero foreground/session values.
-                    // They must survive a screen-time-only refresh instead of being mistaken for
-                    // empty screen recovery and deleted.
+                } else if (hasExNetBytes) {
+                    // Preserve background-only app rows carrying real recovered OS network bytes
+                    mergedRawDurations[pkg] = 0L
+                    mergedSessions[pkg] = 0
+                    metaByPkg[pkg] = ex!!
+                    if (hasIntervalData) appCovDeletes.add(pkg to h)
+                } else if (ex != null && ex.id != 0L) {
                     appIdsToDelete.add(ex.id)
+                    appCovDeletes.add(pkg to h)
                     touchedDates.add(ex.localDate)
                     updatedHours.add(h)
                 }
             }
 
             // Reconcile per-app recovered durations against the full effective screen-on ceiling for this hour
-            // so recovered app attribution inside already-measured device screen-on hours is preserved.
             val hasDeviceBudget = mergedOsCeiling > 0L ||
                 measuredOn > 0L ||
                 clampedRecOn > 0L ||
@@ -598,7 +572,7 @@ object ScreenTimeRecoveryCalculator {
             val nonAuthFloor = when {
                 isAuthoritativeHour -> 0L
                 existingDev == null -> hLen
-                else -> (measuredAppSum + existingAppSum).coerceAtMost(hLen)
+                else -> (measuredAppSum + maxOf(existingAppSum, mergedRawDurations.values.sum())).coerceAtMost(hLen)
             }
             val effectiveFullScreenOn = if (hasDeviceBudget) {
                 maxOf(measuredOn + clampedRecOn, mergedOsCeiling, nonAuthFloor).coerceIn(0L, hLen)
@@ -607,32 +581,42 @@ object ScreenTimeRecoveryCalculator {
             }
             val maxAllowedAppRec = (effectiveFullScreenOn - measuredAppSum)
                 .coerceIn(0L, (hLen - measuredAppSum).coerceAtLeast(0L))
-            val mergedAppSum = mergedRawDurations.values.sum()
+            val fgOnlyDurations = mergedRawDurations.filterValues { it >= MIN_RECOVERED_GAP_MS }
+            val mergedAppSum = fgOnlyDurations.values.sum()
             val scaledApps = if (mergedAppSum <= maxAllowedAppRec) {
                 ReconciledAppHourResult(
                     finalScreenOnMs = maxAllowedAppRec,
-                    appDurationsMs = mergedRawDurations,
+                    appDurationsMs = fgOnlyDurations,
                     unattributedMs = (maxAllowedAppRec - mergedAppSum).coerceAtLeast(0L)
                 )
             } else {
-                ScreenTimeReconciler.scaleAppsDownToScreenOn(mergedRawDurations, maxAllowedAppRec)
+                ScreenTimeReconciler.scaleAppsDownToScreenOn(fgOnlyDurations, maxAllowedAppRec)
             }
 
             var hourAppTotal = 0L
             for (pkg in allPkgs) {
                 val ex = existingHourApps[pkg]
-                val fr = freshHourApps[pkg]
+                if (ex?.isSealed == true) {
+                    hourAppTotal += ex.totalForegroundMs
+                    totalAppMs += ex.totalForegroundMs
+                    continue
+                }
+                val hasExNetBytes = ex != null && (
+                    ex.wifiRxBytes != null || ex.wifiTxBytes != null ||
+                        ex.mobileRxBytes != null || ex.mobileTxBytes != null
+                    )
                 val finalMs = scaledApps.appDurationsMs[pkg] ?: 0L
-                if (finalMs < MIN_RECOVERED_GAP_MS) {
-                    if (ex != null && ex.id != 0L && !ex.hasRecoveredSidecarMetrics()) {
+                if (finalMs < MIN_RECOVERED_GAP_MS && !hasExNetBytes) {
+                    if (ex != null && ex.id != 0L) {
                         appIdsToDelete.add(ex.id)
+                        appCovDeletes.add(pkg to h)
                         touchedDates.add(ex.localDate)
                         updatedHours.add(h)
                     }
                     continue
                 }
                 val meta = metaByPkg[pkg] ?: continue
-                val sess = mergedSessions[pkg] ?: 1
+                val sess = if (finalMs >= MIN_RECOVERED_GAP_MS) (mergedSessions[pkg] ?: 1) else 0
                 hourAppTotal += finalMs
                 totalAppMs += finalMs
 
@@ -640,31 +624,23 @@ object ScreenTimeRecoveryCalculator {
                 if (finalMs > prevMs) {
                     addedAppMs += (finalMs - prevMs)
                 }
-                val freshIntervals = fr?.foregroundIntervalsCompact.orEmpty()
-                val mergedIntervals = when {
-                    isAuthoritativeHour -> fr?.foregroundIntervalsCompact
-                    ex == null -> fr?.foregroundIntervalsCompact
-                    ex.totalForegroundMs <= 0L && ex.foregroundIntervalsCompact == null -> fr?.foregroundIntervalsCompact
-                    ex.foregroundIntervalsCompact == null -> null // legacy aggregate has no precise interval provenance
-                    fr?.foregroundIntervalsCompact == null -> ex.foregroundIntervalsCompact
-                    else -> {
-                        // Keep already-persisted H intervals first if an hour budget forced scaling.
-                        // The compact coverage must never claim more duration than the stored aggregate.
-                        val oldSpans = TimeIntervalUtils.decodeRelativeOffsets(h, ex.foregroundIntervalsCompact)
-                        val addedSpans = TimeIntervalUtils.subtractSpansFromList(
-                            TimeIntervalUtils.decodeRelativeOffsets(h, freshIntervals), oldSpans
+
+                // Persist merged compact interval offsets for future interval-union runs
+                val netPkgSpans = mergedAppSpansMap[pkg].orEmpty()
+                if (netPkgSpans.isNotEmpty() && finalMs >= MIN_RECOVERED_GAP_MS) {
+                    val encoded = TimeIntervalUtils.mergeEncodedHourOffsets(h, "", netPkgSpans)
+                    appCovUpserts.add(
+                        RecoveredAppCoverageHourEntity(
+                            packageName = pkg,
+                            hourStartEpoch = h,
+                            localDate = meta.localDate,
+                            recoveredIntervalsCompact = encoded,
+                            updatedAtMs = nowMs
                         )
-                        val selectedOld = takeIntervals(oldSpans, finalMs)
-                        val selectedNew = takeIntervals(
-                            TimeIntervalUtils.subtractSpansFromList(addedSpans, selectedOld),
-                            (finalMs - TimeIntervalUtils.totalDurationMs(selectedOld)).coerceAtLeast(0L)
-                        )
-                        TimeIntervalUtils.encodeRelativeOffsets(h, selectedOld + selectedNew)
-                    }
+                    )
                 }
-                if (ex == null || ex.totalForegroundMs != finalMs || ex.sessionCount != sess ||
-                    ex.foregroundIntervalsCompact != mergedIntervals
-                ) {
+
+                if (ex == null || ex.totalForegroundMs != finalMs || ex.sessionCount != sess) {
                     appUpserts.add(
                         RecoveredHourlyAppScreenEntity(
                             id = ex?.id ?: 0L,
@@ -676,23 +652,21 @@ object ScreenTimeRecoveryCalculator {
                             dayOfMonth = meta.dayOfMonth,
                             hourOfDay = meta.hourOfDay,
                             totalForegroundMs = finalMs,
+                            onBatteryForegroundMs = ex?.onBatteryForegroundMs?.coerceAtMost(finalMs) ?: 0L,
+                            chargingForegroundMs = ex?.chargingForegroundMs?.coerceAtMost(finalMs) ?: 0L,
                             sessionCount = sess,
-                            source = MeasurementQuality.RECOVERED,
-                            updatedAtMs = nowMs,
-                            onBatteryForegroundMs = ex?.onBatteryForegroundMs,
-                            chargingForegroundMs = ex?.chargingForegroundMs,
-                            launchCount = ex?.launchCount,
+                            launchCount = ex?.launchCount ?: 0,
                             attributedMah = ex?.attributedMah,
                             attributedEnergyJ = ex?.attributedEnergyJ,
                             wifiRxBytes = ex?.wifiRxBytes,
                             wifiTxBytes = ex?.wifiTxBytes,
                             mobileRxBytes = ex?.mobileRxBytes,
                             mobileTxBytes = ex?.mobileTxBytes,
-                            estimateConfidence = ex?.estimateConfidence,
-                            estimateSourceTier = ex?.estimateSourceTier,
-                            estimateModelVersion = ex?.estimateModelVersion,
-                            estimatedAtMs = ex?.estimatedAtMs,
-                            foregroundIntervalsCompact = mergedIntervals
+                            measurementQuality = ex?.measurementQuality ?: MeasurementQuality.RECOVERED,
+                            isSealed = false,
+                            confidence = ex?.confidence ?: 0.0,
+                            sourceTier = ex?.sourceTier ?: EstimationSourceTiers.RECOVERY_MODEL,
+                            updatedAtMs = nowMs
                         )
                     )
                     touchedDates.add(meta.localDate)
@@ -700,7 +674,15 @@ object ScreenTimeRecoveryCalculator {
                 }
             }
 
-            // Finalize device row
+            if (devIsSealed) {
+                totalDevMs += existingDev!!.screenOnMs
+                continue
+            }
+
+            val hasExDevNetBytes = existingDev != null && (
+                existingDev.wifiRxBytes != null || existingDev.wifiTxBytes != null ||
+                    existingDev.mobileRxBytes != null || existingDev.mobileTxBytes != null
+                )
             val effectiveRecOn = if (sawDeviceScreenEvents) {
                 clampedRecOn
             } else {
@@ -709,50 +691,14 @@ object ScreenTimeRecoveryCalculator {
             val effectiveRecOff = clampedRecOff.coerceIn(0L, (hLen - measuredOn - measuredOff - effectiveRecOn).coerceAtLeast(0L))
             val devMeta = freshDev ?: existingDev
 
-            val mergedScreenOnIntervals = when {
-                isAuthoritativeHour -> freshDev?.screenOnIntervalsCompact
-                existingDev == null -> freshDev?.screenOnIntervalsCompact
-                existingDev.screenOnMs <= 0L && existingDev.screenOnIntervalsCompact == null -> freshDev?.screenOnIntervalsCompact
-                existingDev.screenOnIntervalsCompact == null -> null
-                freshDev?.screenOnIntervalsCompact == null -> existingDev.screenOnIntervalsCompact
-                else -> {
-                    val oldSpans = TimeIntervalUtils.decodeRelativeOffsets(h, existingDev.screenOnIntervalsCompact)
-                    val newSpans = TimeIntervalUtils.subtractSpansFromList(
-                        TimeIntervalUtils.decodeRelativeOffsets(h, freshDev.screenOnIntervalsCompact), oldSpans
-                    )
-                    val selectedOld = takeIntervals(oldSpans, clampedRecOn)
-                    val selectedNew = takeIntervals(
-                        TimeIntervalUtils.subtractSpansFromList(newSpans, selectedOld),
-                        (clampedRecOn - TimeIntervalUtils.totalDurationMs(selectedOld)).coerceAtLeast(0L)
-                    )
-                    TimeIntervalUtils.encodeRelativeOffsets(h, selectedOld + selectedNew)
-                }
-            }
-            val mergedScreenOffIntervals = when {
-                isAuthoritativeHour -> freshDev?.screenOffIntervalsCompact
-                existingDev == null -> freshDev?.screenOffIntervalsCompact
-                existingDev.screenOffMs <= 0L && existingDev.screenOffIntervalsCompact == null -> freshDev?.screenOffIntervalsCompact
-                existingDev.screenOffIntervalsCompact == null -> null
-                freshDev?.screenOffIntervalsCompact == null -> existingDev.screenOffIntervalsCompact
-                else -> {
-                    val oldSpans = TimeIntervalUtils.decodeRelativeOffsets(h, existingDev.screenOffIntervalsCompact)
-                    val newSpans = TimeIntervalUtils.subtractSpansFromList(
-                        TimeIntervalUtils.decodeRelativeOffsets(h, freshDev.screenOffIntervalsCompact), oldSpans
-                    )
-                    val selectedOld = takeIntervals(oldSpans, clampedRecOff)
-                    val selectedNew = takeIntervals(
-                        TimeIntervalUtils.subtractSpansFromList(newSpans, selectedOld),
-                        (clampedRecOff - TimeIntervalUtils.totalDurationMs(selectedOld)).coerceAtLeast(0L)
-                    )
-                    TimeIntervalUtils.encodeRelativeOffsets(h, selectedOld + selectedNew)
-                }
-            }
-            val hasDeviceSidecar = existingDev?.hasRecoveredSidecarMetrics() == true
-            if (effectiveRecOn < MIN_RECOVERED_GAP_MS && effectiveRecOff < MIN_RECOVERED_GAP_MS &&
-                mergedOsCeiling < MIN_RECOVERED_GAP_MS && !hasDeviceSidecar
+            if (effectiveRecOn < MIN_RECOVERED_GAP_MS &&
+                effectiveRecOff < MIN_RECOVERED_GAP_MS &&
+                mergedOsCeiling < MIN_RECOVERED_GAP_MS &&
+                !hasExDevNetBytes
             ) {
                 if (existingDev != null) {
                     devHoursToDelete.add(h)
+                    devCovDeletes.add(h)
                     touchedDates.add(existingDev.localDate)
                     updatedHours.add(h)
                 }
@@ -762,12 +708,21 @@ object ScreenTimeRecoveryCalculator {
                 if (effectiveRecOn > prevDevOn) {
                     addedDevMs += (effectiveRecOn - prevDevOn)
                 }
+                if (mergedScrOnSpans.isNotEmpty() || mergedScrOffSpans.isNotEmpty()) {
+                    devCovUpserts.add(
+                        RecoveredCoverageHourEntity(
+                            hourStartEpoch = h,
+                            localDate = devMeta.localDate,
+                            recoveredScreenIntervalsCompact = TimeIntervalUtils.mergeEncodedHourOffsets(h, "", mergedScrOnSpans),
+                            recoveredScreenOffIntervalsCompact = TimeIntervalUtils.mergeEncodedHourOffsets(h, "", mergedScrOffSpans),
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
                 if (existingDev == null ||
                     existingDev.screenOnMs != effectiveRecOn ||
                     existingDev.screenOffMs != effectiveRecOff ||
-                    existingDev.osScreenOnMs != mergedOsCeiling ||
-                    existingDev.screenOnIntervalsCompact != mergedScreenOnIntervals ||
-                    existingDev.screenOffIntervalsCompact != mergedScreenOffIntervals
+                    existingDev.osScreenOnMs != mergedOsCeiling
                 ) {
                     devUpserts.add(
                         RecoveredHourlyDeviceScreenEntity(
@@ -779,9 +734,6 @@ object ScreenTimeRecoveryCalculator {
                             hourOfDay = devMeta.hourOfDay,
                             screenOnMs = effectiveRecOn,
                             screenOffMs = effectiveRecOff,
-                            source = MeasurementQuality.RECOVERED,
-                            updatedAtMs = nowMs,
-                            osScreenOnMs = mergedOsCeiling,
                             wholeDeviceDischargeMah = existingDev?.wholeDeviceDischargeMah,
                             screenOnDischargeMah = existingDev?.screenOnDischargeMah,
                             screenOffDischargeMah = existingDev?.screenOffDischargeMah,
@@ -794,11 +746,11 @@ object ScreenTimeRecoveryCalculator {
                             wifiTxBytes = existingDev?.wifiTxBytes,
                             mobileRxBytes = existingDev?.mobileRxBytes,
                             mobileTxBytes = existingDev?.mobileTxBytes,
-                            estimateConfidence = existingDev?.estimateConfidence,
-                            estimateModelVersion = existingDev?.estimateModelVersion,
-                            estimatedAtMs = existingDev?.estimatedAtMs,
-                            screenOnIntervalsCompact = mergedScreenOnIntervals,
-                            screenOffIntervalsCompact = mergedScreenOffIntervals
+                            quality = existingDev?.quality ?: MeasurementQuality.RECOVERED,
+                            isSealed = false,
+                            osScreenOnMs = mergedOsCeiling,
+                            confidence = existingDev?.confidence ?: 0.0,
+                            updatedAtMs = nowMs
                         )
                     )
                     touchedDates.add(devMeta.localDate)
@@ -817,23 +769,14 @@ object ScreenTimeRecoveryCalculator {
             newlyAddedAppMs = addedAppMs,
             totalStoredDeviceScreenOnMs = totalDevMs,
             totalStoredAppMs = totalAppMs,
-            hoursUpdatedCount = updatedHours.size
+            hoursUpdatedCount = updatedHours.size,
+            appCoverageToUpsert = appCovUpserts,
+            appCoverageKeysToDelete = appCovDeletes,
+            deviceCoverageToUpsert = devCovUpserts,
+            deviceCoverageHoursToDelete = devCovDeletes
         )
     }
 }
-
-private fun RecoveredHourlyAppScreenEntity.hasRecoveredSidecarMetrics(): Boolean =
-    onBatteryForegroundMs != null || chargingForegroundMs != null || launchCount != null ||
-        attributedMah != null || attributedEnergyJ != null || wifiRxBytes != null || wifiTxBytes != null ||
-        mobileRxBytes != null || mobileTxBytes != null || estimateConfidence != null ||
-        estimateSourceTier != null || estimateModelVersion != null || estimatedAtMs != null
-
-private fun RecoveredHourlyDeviceScreenEntity.hasRecoveredSidecarMetrics(): Boolean =
-    wholeDeviceDischargeMah != null || screenOnDischargeMah != null || screenOffDischargeMah != null ||
-        appAttributedMah != null || unallocatedMah != null || reconciliationAdjustmentMah != null ||
-        totalEnergyJ != null || screenOffEnergyJ != null || wifiRxBytes != null || wifiTxBytes != null ||
-        mobileRxBytes != null || mobileTxBytes != null || estimateConfidence != null ||
-        estimateModelVersion != null || estimatedAtMs != null
 
 /**
  * Coordinates automatic & manual screen-time recovery from Android UsageStatsManager.queryEvents().
@@ -1014,9 +957,20 @@ class ScreenTimeRecoveryEngine(
                     val ledgerMap = recDao.getCoverageHoursInEpochRange(startHour, endHour)
                         .associateBy { it.hourStartEpoch }
 
-                    // Existing permanently stored recovered hourly aggregations in scanned window
+                    // Existing permanently stored recovered hourly aggregations & compact interval coverage
                     val existingRecApps = recDao.getRecoveredHourlyAppsInEpochRangeSync(startHour, endHour)
                     val existingRecDevs = recDao.getRecoveredHourlyDeviceInEpochRangeSync(startHour, endHour)
+                    val existingDevCov = recDao.getRecoveredCoverageHoursInEpochRange(startHour, endHour)
+                    val existingAppCov = recDao.getRecoveredAppCoverageInEpochRange(startHour, endHour)
+                    val existingScreenOnSpansMap = existingDevCov.associate { row ->
+                        row.hourStartEpoch to TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, row.recoveredScreenIntervalsCompact)
+                    }
+                    val existingScreenOffSpansMap = existingDevCov.associate { row ->
+                        row.hourStartEpoch to TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, row.recoveredScreenOffIntervalsCompact)
+                    }
+                    val existingAppSpansMap = existingAppCov.associate { row ->
+                        (row.packageName to row.hourStartEpoch) to TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, row.recoveredIntervalsCompact)
+                    }
 
                     // Also include any still-retained non-recovered raw sessions
                     val rawAppSpans = mutableMapOf<Long, MutableList<TimeSpan>>()
@@ -1036,6 +990,19 @@ class ScreenTimeRecoveryEngine(
                         }
                     }
 
+                    val measuredAppSpansUnion = (ledgerMap.keys + rawAppSpans.keys).associateWith { h ->
+                        val fromLedger = ledgerMap[h]?.let {
+                            TimeIntervalUtils.decodeRelativeOffsets(h, it.measuredAppIntervalsCompact)
+                        }.orEmpty()
+                        TimeIntervalUtils.mergeSpans(fromLedger + rawAppSpans[h].orEmpty())
+                    }
+                    val measuredScreenSpansUnion = (ledgerMap.keys + rawScreenOnSpans.keys).associateWith { h ->
+                        val fromLedger = ledgerMap[h]?.let {
+                            TimeIntervalUtils.decodeRelativeOffsets(h, it.measuredScreenIntervalsCompact)
+                        }.orEmpty()
+                        TimeIntervalUtils.mergeSpans(fromLedger + rawScreenOnSpans[h].orEmpty())
+                    }
+
                     // 1) Compute genuinely missing gaps strictly outside measured data
                     val computed = ScreenTimeRecoveryCalculator.compute(
                         RecoveryComputationInput(
@@ -1048,32 +1015,11 @@ class ScreenTimeRecoveryEngine(
                             retainedRawScreenOnSpansByHour = rawScreenOnSpans,
                             windowStartMs = windowStart,
                             windowEndMs = nowMs,
-                            nowMs = nowMs,
-                            existingRecoveredAppSpansByKey = existingRecApps.mapNotNull { row ->
-                                row.foregroundIntervalsCompact?.let { encoded ->
-                                    (row.packageName to row.hourStartEpoch) to
-                                        TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, encoded)
-                                }
-                            }.toMap(),
-                            existingRecoveredScreenOnSpansByHour = existingRecDevs.mapNotNull { row ->
-                                row.screenOnIntervalsCompact?.let { encoded ->
-                                    row.hourStartEpoch to TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, encoded)
-                                }
-                            }.toMap(),
-                            existingRecoveredScreenOffSpansByHour = existingRecDevs.mapNotNull { row ->
-                                row.screenOffIntervalsCompact?.let { encoded ->
-                                    row.hourStartEpoch to TimeIntervalUtils.decodeRelativeOffsets(row.hourStartEpoch, encoded)
-                                }
-                            }.toMap(),
-                            existingRecoveredAppMsByHour = existingRecApps.groupBy { it.hourStartEpoch }
-                                .mapValues { (_, rows) -> rows.sumOf { it.totalForegroundMs } },
-                            existingRecoveredScreenOnMsByHour = existingRecDevs.associate { it.hourStartEpoch to it.screenOnMs },
-                            existingRecoveredScreenOffMsByHour = existingRecDevs.associate { it.hourStartEpoch to it.screenOffMs }
+                            nowMs = nowMs
                         )
                     )
 
-                    // 2) Reconcile with permanently stored recovered hourly aggregations (preserve expired history,
-                    //    and never let a partially-evicted boundary hour overwrite earlier recovered sub-hour data).
+                    // 2) Reconcile with permanently stored recovered hourly aggregations using true interval union
                     val earliestAvailable = timeline.earliestEventMs
                     val authoritativeHours = if (earliestAvailable != null) {
                         computed.touchedHourStarts.filter { h -> earliestAvailable <= h }.toSet()
@@ -1089,7 +1035,12 @@ class ScreenTimeRecoveryEngine(
                         measuredDeviceScreenOffHours = measuredDevOffMap,
                         sawDeviceScreenEvents = timeline.sawDeviceScreenEvents,
                         nowMs = nowMs,
-                        authoritativeFreshHours = authoritativeHours
+                        authoritativeFreshHours = authoritativeHours,
+                        existingAppSpans = existingAppSpansMap,
+                        existingScreenOnSpans = existingScreenOnSpansMap,
+                        existingScreenOffSpans = existingScreenOffSpansMap,
+                        measuredAppSpansByHour = measuredAppSpansUnion,
+                        measuredScreenOnSpansByHour = measuredScreenSpansUnion
                     )
 
                     val sealedUntilMs = settings.sealedUntilEpochMs
@@ -1099,11 +1050,12 @@ class ScreenTimeRecoveryEngine(
 
                     // Persist only changed/new UNSEALED hourly rows; never modify sealed hours.
                     val appIdsToDeleteUnsealed = if (sealedUntilMs > 0L) {
-                        val sealedAppIds = existingRecApps.filter { it.hourStartEpoch < sealedUntilMs }.map { it.id }.toSet()
+                        val sealedAppIds = existingRecApps.filter { it.hourStartEpoch < sealedUntilMs || it.isSealed }.map { it.id }.toSet()
                         reconciled.appIdsToDelete.filter { it !in sealedAppIds }
                     } else reconciled.appIdsToDelete
                     val devHoursToDeleteUnsealed = if (sealedUntilMs > 0L) {
-                        reconciled.deviceHoursToDelete.filter { it >= sealedUntilMs }
+                        val sealedDevHours = existingRecDevs.filter { it.isSealed }.map { it.hourStartEpoch }.toSet()
+                        reconciled.deviceHoursToDelete.filter { it >= sealedUntilMs && it !in sealedDevHours }
                     } else reconciled.deviceHoursToDelete
                     val appRowsToUpsertUnsealed = if (sealedUntilMs > 0L) {
                         reconciled.appRowsToUpsert.filter { it.hourStartEpoch >= sealedUntilMs }
@@ -1125,6 +1077,24 @@ class ScreenTimeRecoveryEngine(
                     }
                     if (devRowsToUpsertUnsealed.isNotEmpty()) {
                         recDao.upsertRecoveredHourlyDevices(devRowsToUpsertUnsealed)
+                    }
+
+                    // Persist recovered interval coverage ledger (unsealed hours only)
+                    val appCovToUpsertUnsealed = reconciled.appCoverageToUpsert.filter { sealedUntilMs <= 0L || it.hourStartEpoch >= sealedUntilMs }
+                    val appCovToDeleteUnsealed = reconciled.appCoverageKeysToDelete.filter { sealedUntilMs <= 0L || it.second >= sealedUntilMs }
+                    val devCovToUpsertUnsealed = reconciled.deviceCoverageToUpsert.filter { sealedUntilMs <= 0L || it.hourStartEpoch >= sealedUntilMs }
+                    val devCovToDeleteUnsealed = reconciled.deviceCoverageHoursToDelete.filter { sealedUntilMs <= 0L || it >= sealedUntilMs }
+                    if (appCovToDeleteUnsealed.isNotEmpty()) {
+                        for ((pkg, h) in appCovToDeleteUnsealed) recDao.deleteRecoveredAppCoverage(pkg, h)
+                    }
+                    if (appCovToUpsertUnsealed.isNotEmpty()) {
+                        recDao.upsertRecoveredAppCoverage(appCovToUpsertUnsealed)
+                    }
+                    if (devCovToDeleteUnsealed.isNotEmpty()) {
+                        for (h in devCovToDeleteUnsealed) recDao.deleteRecoveredCoverageHour(h)
+                    }
+                    if (devCovToUpsertUnsealed.isNotEmpty()) {
+                        recDao.upsertRecoveredCoverageHours(devCovToUpsertUnsealed)
                     }
 
                     // Rebuild permanent recovered_daily_screen rows for all unsealed affected dates

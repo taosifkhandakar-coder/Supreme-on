@@ -2,10 +2,9 @@ package com.example.domain
 
 import androidx.room.withTransaction
 import com.example.data.db.EstimatedDailyEntity
-import com.example.data.db.EstimatedHourlyAppEntity
-import com.example.data.db.EstimatedHourlyDeviceEntity
 import com.example.data.db.EstimationStateEntity
 import com.example.data.db.EstimationStatuses
+import com.example.data.db.MeasurementQuality
 import com.example.data.db.OperationReportEntity
 import com.example.data.db.OperationReportStatuses
 import com.example.data.db.OperationReportTypes
@@ -61,6 +60,17 @@ class EstimationCoordinator(
         const val DEFAULT_DEBOUNCE_MS = 3L * 60L * 1000L // 3 minutes
         const val DEFAULT_TIME_BUDGET_MS = 12_000L
         const val WEEKLY_FULL_RECOMPUTE_MS = 7L * 24L * 60L * 60L * 1000L
+        const val DAILY_AUTO_ESTIMATION_MS = 24L * 60L * 60L * 1000L
+
+        private fun isAutomaticTrigger(reason: String): Boolean {
+            val r = reason.lowercase()
+            return r == "aggregation" ||
+                r == "recovery_startup" ||
+                r == "recovery_periodic" ||
+                r == "integrity_repair" ||
+                r.endsWith("_retry") ||
+                r.endsWith("_continue")
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -89,6 +99,18 @@ class EstimationCoordinator(
                     pendingReason = null
                     pendingForceFull = false
                     rr to ff
+                }
+                if (!full && isAutomaticTrigger(r)) {
+                    val state = db.estimationDao().getEstimationStateSync()
+                    val now = System.currentTimeMillis()
+                    val alreadyRanToday = state != null &&
+                        state.status != EstimationStatuses.INSUFFICIENT_BASELINE &&
+                        state.lastRunAtMs > 0L &&
+                        (now - state.lastRunAtMs) < DAILY_AUTO_ESTIMATION_MS &&
+                        TimeAndFormatUtils.formatLocalDate(state.lastRunAtMs) == TimeAndFormatUtils.formatLocalDate(now)
+                    if (alreadyRanToday) {
+                        return@launch
+                    }
                 }
                 runRecalculation(reason = r, forceFull = full)
             }
@@ -228,49 +250,116 @@ class EstimationCoordinator(
                     TimeAndFormatUtils.formatLocalDate(sealedUntilMs)
                 } else null
 
+                val recoveredApps = recDao.getAllRecoveredHourlyAppsSync()
+                val recoveredDevs = recDao.getAllRecoveredHourlyDeviceSync()
+
+                // Track measured network availability INDEPENDENTLY per RX/TX field
+                val measuredWifiRxHours = measuredDevs.filter { it.wifiRxBytes != null }.mapTo(mutableSetOf()) { it.hourStartEpoch }
+                val measuredWifiTxHours = measuredDevs.filter { it.wifiTxBytes != null }.mapTo(mutableSetOf()) { it.hourStartEpoch }
+                val measuredMobileRxHours = measuredDevs.filter { it.mobileRxBytes != null }.mapTo(mutableSetOf()) { it.hourStartEpoch }
+                val measuredMobileTxHours = measuredDevs.filter { it.mobileTxBytes != null }.mapTo(mutableSetOf()) { it.hourStartEpoch }
+                val measuredAppNetByKey = measuredApps.associate { row ->
+                    (row.packageName to row.hourStartEpoch) to MeasuredNetFields(
+                        hasWifiRx = row.wifiRxBytes != null,
+                        hasWifiTx = row.wifiTxBytes != null,
+                        hasMobileRx = row.mobileRxBytes != null,
+                        hasMobileTx = row.mobileTxBytes != null
+                    )
+                }
+
+                fun isMissingAnyNetField(h: Long): Boolean =
+                    h !in measuredWifiRxHours || h !in measuredWifiTxHours ||
+                        h !in measuredMobileRxHours || h !in measuredMobileTxHours
+
+                val tenDaysAgoHour = TimeAndFormatUtils.startOfLocalHour(
+                    (nowMs - AggregationAndCleanupEngine.RAW_SESSION_RETENTION_MS).coerceAtLeast(0L)
+                )
+                val netWindowStartHour = maxOf(tenDaysAgoHour, if (sealedUntilMs > 0L) sealedUntilMs else 0L)
+                val currentHour = TimeAndFormatUtils.startOfLocalHour(nowMs)
+                val targetHours = buildSet {
+                    recoveredApps.forEach {
+                        val h = it.hourStartEpoch
+                        if (!it.isSealed && h >= sealedUntilMs && isMissingAnyNetField(h)) add(h)
+                    }
+                    recoveredDevs.forEach {
+                        val h = it.hourStartEpoch
+                        if (!it.isSealed && h >= sealedUntilMs && isMissingAnyNetField(h)) add(h)
+                    }
+                    measuredDevs.forEach {
+                        val h = it.hourStartEpoch
+                        if (!it.isSealed && h in netWindowStartHour..currentHour && isMissingAnyNetField(h)) {
+                            add(h)
+                        }
+                    }
+                    if (osNetworkHistoryProvider != null && netWindowStartHour <= currentHour) {
+                        var cursor = netWindowStartHour
+                        while (cursor <= currentHour) {
+                            if (isMissingAnyNetField(cursor)) add(cursor)
+                            cursor += ScreenTimeReconciler.hourLengthMs(cursor)
+                        }
+                    }
+                }
+
                 if (profileSet.status == EstimationStatuses.INSUFFICIENT_BASELINE || profileSet.deviceProfile == null) {
+                    // Decouple OS network recovery from battery estimation baseline:
+                    // still recover real Wi-Fi/mobile bytes into H even when mAh/J baseline is insufficient.
+                    val osNetByHourOnly = fetchOsNetworkByHour(targetHours)
+                    val osNetByAppHourOnly = if (osNetByHourOnly.isEmpty() && osNetworkProvider != null) {
+                        fetchOsNetworkByAppHourFallback(
+                            recoveredApps = recoveredApps,
+                            sealedUntilMs = sealedUntilMs,
+                            isMissingAnyNetField = ::isMissingAnyNetField,
+                            startWall = startWall
+                        )
+                    } else emptyMap()
+                    val netOnlyResult = if (osNetByHourOnly.isNotEmpty() || osNetByAppHourOnly.isNotEmpty()) {
+                        EstimationEngine.buildOsNetworkOnlyResult(
+                            recoveredApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
+                            recoveredDevices = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
+                            osNetworkByAppHour = osNetByAppHourOnly,
+                            osNetworkByHour = osNetByHourOnly,
+                            packageUids = pkgUids,
+                            measuredWifiRxHours = measuredWifiRxHours,
+                            measuredWifiTxHours = measuredWifiTxHours,
+                            measuredMobileRxHours = measuredMobileRxHours,
+                            measuredMobileTxHours = measuredMobileTxHours,
+                            measuredAppNetByKey = measuredAppNetByKey,
+                            nowMs = nowMs
+                        )
+                    } else null
+
                     val dur = (System.currentTimeMillis() - startWall).coerceAtLeast(0L)
                     if (sealedDateBoundary == null) {
                         estDao.deleteAllEstimatedData()
                     } else {
                         estDao.deleteEstimatedDataInRange(sealedDateBoundary, "9999-12-31")
                     }
-                    // Keep recovered screen/network facts, but remove stale battery estimates that
-                    // were calculated from a measured baseline which is no longer available.
-                    val recoveredAppRows = recDao.getAllRecoveredHourlyAppsSync()
-                        .filter { it.hourStartEpoch >= sealedUntilMs }
-                        .map { row ->
-                            row.copy(
-                                onBatteryForegroundMs = null,
-                                chargingForegroundMs = null,
-                                launchCount = null,
-                                attributedMah = null,
-                                attributedEnergyJ = null,
-                                estimateConfidence = null,
-                                estimateSourceTier = null,
-                                estimateModelVersion = null,
-                                estimatedAtMs = null
-                            )
+                    var netRowsWritten = 0
+                    if (netOnlyResult != null && (netOnlyResult.appRows.isNotEmpty() || netOnlyResult.deviceRows.isNotEmpty())) {
+                        netRowsWritten = syncEstimatesAndNetworkIntoRecoveredTables(
+                            recDao = recDao,
+                            sealedUntilMs = sealedUntilMs,
+                            estApps = netOnlyResult.appRows,
+                            estDevs = netOnlyResult.deviceRows,
+                            nowMs = nowMs
+                        )
+                        val appsByDate = netOnlyResult.appRows.groupBy { it.localDate }
+                        val devsByDate = netOnlyResult.deviceRows.groupBy { it.localDate }
+                        val dailiesByDate = netOnlyResult.dailyRows.associateBy { it.localDate }
+                        for (date in (appsByDate.keys + devsByDate.keys).sorted()) {
+                            if (sealedDateBoundary != null && date < sealedDateBoundary) continue
+                            db.withTransaction {
+                                estDao.replaceDayEstimates(
+                                    localDate = date,
+                                    appRows = appsByDate[date].orEmpty(),
+                                    deviceRows = devsByDate[date].orEmpty(),
+                                    dailyRow = dailiesByDate[date],
+                                    tbAppRows = emptyList(),
+                                    tbDeviceRows = emptyList()
+                                )
+                            }
                         }
-                    val recoveredDeviceRows = recDao.getAllRecoveredHourlyDeviceSync()
-                        .filter { it.hourStartEpoch >= sealedUntilMs }
-                        .map { row ->
-                            row.copy(
-                                wholeDeviceDischargeMah = null,
-                                screenOnDischargeMah = null,
-                                screenOffDischargeMah = null,
-                                appAttributedMah = null,
-                                unallocatedMah = null,
-                                reconciliationAdjustmentMah = null,
-                                totalEnergyJ = null,
-                                screenOffEnergyJ = null,
-                                estimateConfidence = null,
-                                estimateModelVersion = null,
-                                estimatedAtMs = null
-                            )
-                        }
-                    if (recoveredAppRows.isNotEmpty()) recDao.upsertRecoveredHourlyApps(recoveredAppRows)
-                    if (recoveredDeviceRows.isNotEmpty()) recDao.upsertRecoveredHourlyDevices(recoveredDeviceRows)
+                    }
                     estDao.upsertEstimationState(
                         EstimationStateEntity(
                             id = 1,
@@ -278,7 +367,7 @@ class EstimationCoordinator(
                             lastRunAtMs = nowMs,
                             lastTrigger = reason,
                             status = EstimationStatuses.INSUFFICIENT_BASELINE,
-                            rowsWritten = 0,
+                            rowsWritten = netRowsWritten,
                             appsProfiled = 0,
                             dirtyReason = null,
                             lastError = null
@@ -289,19 +378,23 @@ class EstimationCoordinator(
                         durationMs = dur,
                         trigger = reason,
                         appsProfiled = 0,
-                        rowsWritten = 0,
+                        rowsWritten = netRowsWritten,
                         changedApps = 0,
-                        note = "Insufficient measured baseline (${profileSet.baselineDistinctDays} day(s), ${"%.2f".format(profileSet.weightedFgHours)}h weighted fg)."
+                        note = "Insufficient measured baseline (${profileSet.baselineDistinctDays} day(s), ${"%.2f".format(profileSet.weightedFgHours)}h weighted fg); recovered $netRowsWritten OS network row(s)."
                     )
                     return@runExclusiveMaintenance EstimationRunOutcome(
                         status = EstimationStatuses.INSUFFICIENT_BASELINE,
-                        rowsWritten = 0,
+                        rowsWritten = netRowsWritten,
                         appsProfiled = 0,
                         changedAppsCount = 0,
                         deviceProfileChanged = false,
                         durationMs = dur,
                         trigger = reason,
-                        message = "Insufficient measured baseline; Full mode shows recovered screen time only."
+                        message = if (netRowsWritten > 0) {
+                            "Insufficient battery baseline; recovered $netRowsWritten OS network row(s) into H."
+                        } else {
+                            "Insufficient measured baseline; Full mode shows recovered screen time only."
+                        }
                     )
                 }
 
@@ -314,26 +407,7 @@ class EstimationCoordinator(
                     effectiveForceFull || EstimationEngine.hasAppProfileChangedMeaningfully(oldAppProfiles[newP.packageName], newP, config)
                 }.map { it.packageName }.toSet()
 
-                var recoveredApps = recDao.getAllRecoveredHourlyAppsSync()
-                var recoveredDevs = recDao.getAllRecoveredHourlyDeviceSync()
                 val existingEstCount = estDao.countEstimatedHourlyApps() + estDao.countEstimatedHourlyDevices()
-
-                // M owns any transport direction it already measured. Remove overlaps from unsealed H;
-                // leave sealed H immutable even if later OS counters become available.
-                val measuredDeviceNetworkByHour = measuredDevs.associateBy { it.hourStartEpoch }
-                val deviceNetworkTouchedHours = mutableSetOf<Long>()
-                recoveredDevs = recoveredDevs.map { recovered ->
-                    if (recovered.hourStartEpoch < sealedUntilMs) return@map recovered
-                    val measured = measuredDeviceNetworkByHour[recovered.hourStartEpoch]
-                    val cleaned = recovered.copy(
-                        wifiRxBytes = if (measured?.wifiRxBytes != null) null else recovered.wifiRxBytes,
-                        wifiTxBytes = if (measured?.wifiTxBytes != null) null else recovered.wifiTxBytes,
-                        mobileRxBytes = if (measured?.mobileRxBytes != null) null else recovered.mobileRxBytes,
-                        mobileTxBytes = if (measured?.mobileTxBytes != null) null else recovered.mobileTxBytes
-                    )
-                    if (cleaned != recovered) deviceNetworkTouchedHours.add(recovered.hourStartEpoch)
-                    cleaned
-                }
 
                 val measuredDevOnByHour = measuredDevs.associate { it.hourStartEpoch to it.screenOnMs }
                 val measuredAppSumByHour = measuredApps
@@ -348,40 +422,8 @@ class EstimationCoordinator(
                     .map { it.hourStartEpoch }
                     .toSet()
 
-                // Track measured network availability independently for each direction. A known RX
-                // counter must not block recovery of missing TX (and vice versa).
-                val measuredWifiRxHours = measuredDevs
-                    .filter { it.wifiRxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredWifiTxHours = measuredDevs
-                    .filter { it.wifiTxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredMobileRxHours = measuredDevs
-                    .filter { it.mobileRxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredMobileTxHours = measuredDevs
-                    .filter { it.mobileTxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredWifiHours = measuredDevs
-                    .filter { it.wifiRxBytes != null && it.wifiTxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredMobileHours = measuredDevs
-                    .filter { it.mobileRxBytes != null && it.mobileTxBytes != null }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val measuredAppNetworkByHour = measuredApps.associate { row ->
-                    (row.packageName to row.hourStartEpoch) to OsNetworkHourBytes(
-                        wifiRxBytes = row.wifiRxBytes,
-                        wifiTxBytes = row.wifiTxBytes,
-                        mobileRxBytes = row.mobileRxBytes,
-                        mobileTxBytes = row.mobileTxBytes
-                    )
-                }
+                val measuredWifiHours = measuredWifiRxHours intersect measuredWifiTxHours
+                val measuredMobileHours = measuredMobileRxHours intersect measuredMobileTxHours
 
                 val currentFingerprint = computeInputFingerprint(
                     deviceProfileFingerprint = profileSet.deviceProfile.fingerprint,
@@ -390,30 +432,19 @@ class EstimationCoordinator(
                     recoveredDevs = recoveredDevs,
                     measuredWifiHours = measuredWifiHours,
                     measuredMobileHours = measuredMobileHours,
+                    measuredDevOnByHour = measuredDevOnByHour,
+                    measuredAppSumByHour = measuredAppSumByHour,
                     measuredWifiRxHours = measuredWifiRxHours,
                     measuredWifiTxHours = measuredWifiTxHours,
                     measuredMobileRxHours = measuredMobileRxHours,
-                    measuredMobileTxHours = measuredMobileTxHours,
-                    measuredAppNetworkByHour = measuredAppNetworkByHour,
-                    measuredDevOnByHour = measuredDevOnByHour,
-                    measuredAppSumByHour = measuredAppSumByHour
+                    measuredMobileTxHours = measuredMobileTxHours
                 )
 
                 val hasMissingNetInMeasuredWindow = osNetworkHistoryProvider != null && measuredDevs.any { dev ->
                     val h = dev.hourStartEpoch
-                    h >= sealedUntilMs && (
-                        dev.wifiRxBytes == null || dev.wifiTxBytes == null ||
-                            dev.mobileRxBytes == null || dev.mobileTxBytes == null
-                        )
+                    !dev.isSealed && h >= sealedUntilMs && isMissingAnyNetField(h)
                 }
-                val hasMissingAppNetInMeasuredWindow = osNetworkHistoryProvider != null && measuredApps.any { app ->
-                    app.hourStartEpoch >= sealedUntilMs && (
-                        app.wifiRxBytes == null || app.wifiTxBytes == null ||
-                            app.mobileRxBytes == null || app.mobileTxBytes == null
-                        )
-                }
-                val noRecovered = recoveredApps.isEmpty() && recoveredDevs.isEmpty() &&
-                    !hasMissingNetInMeasuredWindow && !hasMissingAppNetInMeasuredWindow
+                val noRecovered = recoveredApps.isEmpty() && recoveredDevs.isEmpty() && !hasMissingNetInMeasuredWindow
                 if (noRecovered && existingEstCount == 0 && !deviceChanged && changedPackages.isEmpty()) {
                     val dur = (System.currentTimeMillis() - startWall).coerceAtLeast(0L)
                     estDao.upsertAppProfiles(profileSet.appProfiles.values.toList())
@@ -473,183 +504,22 @@ class EstimationCoordinator(
                     )
                 }
 
-                // Recover genuine OS historical network totals for ANY unsealed hour missing at least one direction
-                // (including screen-off hours and measured screen-on hours lacking Wi-Fi or mobile stats).
-                val tenDaysAgoHour = TimeAndFormatUtils.startOfLocalHour(
-                    (nowMs - AggregationAndCleanupEngine.RAW_SESSION_RETENTION_MS).coerceAtLeast(0L)
-                )
-                val netWindowStartHour = maxOf(tenDaysAgoHour, if (sealedUntilMs > 0L) sealedUntilMs else 0L)
-                val currentHour = TimeAndFormatUtils.startOfLocalHour(nowMs)
-                val targetHours = buildSet {
-                    recoveredApps.forEach {
-                        val h = it.hourStartEpoch
-                        val appNet = measuredAppNetworkByHour[it.packageName to h]
-                        if (h >= sealedUntilMs && (appNet?.wifiRxBytes == null || appNet.wifiTxBytes == null ||
-                                appNet.mobileRxBytes == null || appNet.mobileTxBytes == null)) add(h)
-                    }
-                    recoveredDevs.forEach {
-                        val h = it.hourStartEpoch
-                        val measuredDev = measuredDevs.firstOrNull { row -> row.hourStartEpoch == h }
-                        if (h >= sealedUntilMs && (measuredDev == null || measuredDev.wifiRxBytes == null ||
-                                measuredDev.wifiTxBytes == null || measuredDev.mobileRxBytes == null ||
-                                measuredDev.mobileTxBytes == null)) add(h)
-                    }
-                    measuredDevs.forEach {
-                        val h = it.hourStartEpoch
-                        if (h in netWindowStartHour..currentHour &&
-                            (it.wifiRxBytes == null || it.wifiTxBytes == null || it.mobileRxBytes == null || it.mobileTxBytes == null)) {
-                            add(h)
-                        }
-                    }
-                    measuredApps.forEach {
-                        val h = it.hourStartEpoch
-                        if (h in netWindowStartHour..currentHour &&
-                            (it.wifiRxBytes == null || it.wifiTxBytes == null || it.mobileRxBytes == null || it.mobileTxBytes == null)) {
-                            add(h)
-                        }
-                    }
-                }
-                val osNetworkByHour: Map<Long, OsNetworkHourSnapshot> = if (osNetworkHistoryProvider != null && targetHours.isNotEmpty()) {
-                    val minH = targetHours.minOrNull()!!
-                    val maxH = targetHours.maxOrNull()!!
-                    val maxEnd = maxH + ScreenTimeReconciler.hourLengthMs(maxH)
-                    try {
-                        osNetworkHistoryProvider.invoke(minH, maxEnd, targetHours)
-                    } catch (_: Exception) {
-                        emptyMap()
-                    }
-                } else {
-                    emptyMap()
-                }
-                val osNetworkMap = mutableMapOf<Pair<String, Long>, OsNetworkHourBytes>()
-                if (osNetworkByHour.isEmpty() && osNetworkProvider != null) {
-                    val fallbackTargets = (
-                        recoveredApps.map { it.packageName to it.hourStartEpoch } +
-                            measuredApps.filter { app ->
-                                app.hourStartEpoch in targetHours && (
-                                    app.wifiRxBytes == null || app.wifiTxBytes == null ||
-                                        app.mobileRxBytes == null || app.mobileTxBytes == null
-                                    )
-                            }.map { it.packageName to it.hourStartEpoch }
-                        ).distinct()
-                    for ((packageName, hourStart) in fallbackTargets) {
-                        val measuredAppNet = measuredAppNetworkByHour[packageName to hourStart]
-                        if (measuredAppNet?.wifiRxBytes != null && measuredAppNet.wifiTxBytes != null &&
-                            measuredAppNet.mobileRxBytes != null && measuredAppNet.mobileTxBytes != null
-                        ) continue
-                        if (System.currentTimeMillis() - startWall > timeBudgetMs / 2) break
-                        val osBytes = try {
-                            osNetworkProvider.invoke(
-                                packageName,
-                                hourStart,
-                                hourStart + ScreenTimeReconciler.hourLengthMs(hourStart)
-                            )
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (osBytes != null && osBytes.hasAnyValue) {
-                            osNetworkMap[packageName to hourStart] = osBytes
-                        }
-                    }
-                }
-
-                // Materialize OS per-package network history as H, including network-only app-hours.
-                // Foreground/session fields are never copied from M into H; those remain zero when
-                // Android reports network use without a recovered foreground interval.
-                val measuredAppByKey = measuredApps.associateBy { it.packageName to it.hourStartEpoch }
-                val recoveredAppByKey = recoveredApps.associateBy { it.packageName to it.hourStartEpoch }.toMutableMap()
-                val networkTouchedKeys = mutableSetOf<Pair<String, Long>>()
-
-                fun recoveredNetworkValue(measured: Long?, existing: Long?, osValue: Long?): Long? {
-                    if (measured != null) return null // M already owns this direction; H must not duplicate it.
-                    return if (osValue == null) existing else maxOf(existing ?: 0L, osValue.coerceAtLeast(0L))
-                }
-
-                // If measured app-network counters have since become available, remove that direction
-                // from H even when the current OS snapshot no longer contains the old hour.
-                for ((key, recovered) in recoveredAppByKey.toMap()) {
-                    if (key.second < sealedUntilMs) continue // sealed H rows are immutable
-                    val measured = measuredAppNetworkByHour[key]
-                    val cleaned = recovered.copy(
-                        wifiRxBytes = if (measured?.wifiRxBytes != null) null else recovered.wifiRxBytes,
-                        wifiTxBytes = if (measured?.wifiTxBytes != null) null else recovered.wifiTxBytes,
-                        mobileRxBytes = if (measured?.mobileRxBytes != null) null else recovered.mobileRxBytes,
-                        mobileTxBytes = if (measured?.mobileTxBytes != null) null else recovered.mobileTxBytes
+                // Recover genuine OS historical network totals for ANY unsealed hour missing at least one RX/TX field
+                val osNetworkByHour = fetchOsNetworkByHour(targetHours)
+                val osNetworkMap = if (osNetworkByHour.isEmpty() && osNetworkProvider != null) {
+                    fetchOsNetworkByAppHourFallback(
+                        recoveredApps = recoveredApps,
+                        sealedUntilMs = sealedUntilMs,
+                        isMissingAnyNetField = ::isMissingAnyNetField,
+                        startWall = startWall
                     )
-                    if (cleaned != recovered) {
-                        recoveredAppByKey[key] = cleaned
-                        networkTouchedKeys.add(key)
-                    }
-                }
-
-                val osAppNetworkByHour = osNetworkMap.toMutableMap()
-                for ((hourStart, snapshot) in osNetworkByHour) {
-                    for ((packageName, bytes) in snapshot.byPackage) {
-                        val key = packageName to hourStart
-                        if (!osAppNetworkByHour.containsKey(key)) osAppNetworkByHour[key] = bytes
-                    }
-                }
-                for ((key, osBytes) in osAppNetworkByHour) {
-                        val (packageName, hourStart) = key
-                        if (hourStart < sealedUntilMs) continue // never rewrite finalized H
-                        val key = packageName to hourStart
-                        val existing = recoveredAppByKey[key]
-                        val measuredRow = measuredAppByKey[key]
-                        val measuredNet = measuredAppNetworkByHour[key]
-                        val metadata = existing ?: measuredRow?.let { row ->
-                            RecoveredHourlyAppScreenEntity(
-                                packageName = packageName,
-                                hourStartEpoch = hourStart,
-                                localDate = row.localDate,
-                                year = row.year,
-                                month = row.month,
-                                dayOfMonth = row.dayOfMonth,
-                                hourOfDay = row.hourOfDay,
-                                totalForegroundMs = 0L,
-                                sessionCount = 0,
-                                source = com.example.data.db.MeasurementQuality.RECOVERED,
-                                updatedAtMs = nowMs
-                            )
-                        } ?: TimeAndFormatUtils.splitAcrossLocalHours(hourStart, hourStart + 1L).firstOrNull()?.let { slice ->
-                            RecoveredHourlyAppScreenEntity(
-                                packageName = packageName,
-                                hourStartEpoch = hourStart,
-                                localDate = slice.localDate,
-                                year = slice.year,
-                                month = slice.month,
-                                dayOfMonth = slice.dayOfMonth,
-                                hourOfDay = slice.hourOfDay,
-                                totalForegroundMs = 0L,
-                                sessionCount = 0,
-                                source = com.example.data.db.MeasurementQuality.RECOVERED,
-                                updatedAtMs = nowMs
-                            )
-                        } ?: continue
-
-                        val updated = metadata.copy(
-                            wifiRxBytes = recoveredNetworkValue(measuredNet?.wifiRxBytes, metadata.wifiRxBytes, osBytes.wifiRxBytes),
-                            wifiTxBytes = recoveredNetworkValue(measuredNet?.wifiTxBytes, metadata.wifiTxBytes, osBytes.wifiTxBytes),
-                            mobileRxBytes = recoveredNetworkValue(measuredNet?.mobileRxBytes, metadata.mobileRxBytes, osBytes.mobileRxBytes),
-                            mobileTxBytes = recoveredNetworkValue(measuredNet?.mobileTxBytes, metadata.mobileTxBytes, osBytes.mobileTxBytes),
-                            updatedAtMs = nowMs
-                        )
-                        if (updated.wifiRxBytes != null || updated.wifiTxBytes != null ||
-                            updated.mobileRxBytes != null || updated.mobileTxBytes != null || existing != null
-                        ) {
-                            recoveredAppByKey[key] = updated
-                            networkTouchedKeys.add(key)
-                        }
-                }
-                recoveredApps = recoveredAppByKey.values.toList()
-                val networkRecoveredAppRows = recoveredApps.filter {
-                    (it.packageName to it.hourStartEpoch) in networkTouchedKeys
-                }
+                } else emptyMap()
 
                 // Estimate battery metrics deterministically; network totals come strictly from OS recovery above.
-                val freshlyComputedResult = EstimationEngine.estimateRecoveredHours(
+                val result = EstimationEngine.estimateRecoveredHours(
                     profileSet = profileSet,
-                    recoveredApps = recoveredApps,
-                    recoveredDevices = recoveredDevs,
+                    recoveredApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
+                    recoveredDevices = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
                     osNetworkByAppHour = osNetworkMap,
                     osNetworkByHour = osNetworkByHour,
                     packageCategories = pkgCategories,
@@ -659,81 +529,13 @@ class EstimationCoordinator(
                     config = config,
                     measuredWifiHours = measuredWifiHours,
                     measuredMobileHours = measuredMobileHours,
+                    measuredDeviceOnByHour = measuredDevOnByHour,
+                    measuredAppSumByHour = measuredAppSumByHour,
                     measuredWifiRxHours = measuredWifiRxHours,
                     measuredWifiTxHours = measuredWifiTxHours,
                     measuredMobileRxHours = measuredMobileRxHours,
                     measuredMobileTxHours = measuredMobileTxHours,
-                    measuredAppNetworkByHour = measuredAppNetworkByHour,
-                    measuredDeviceOnByHour = measuredDevOnByHour,
-                    measuredAppSumByHour = measuredAppSumByHour
-                )
-
-                // H resource estimates refresh at most once per local calendar day.
-                // Screen-time/session/network facts may still be added immediately; only battery/energy
-                // estimates are held until the next daily refresh. estimatedAtMs is the per-hour marker.
-                val estimateDayStartMs = TimeAndFormatUtils.startOfLocalDay(nowMs)
-                val appHoursEstimatedToday = recoveredApps
-                    .filter {
-                        (it.estimatedAtMs ?: 0L) >= estimateDayStartMs &&
-                            it.estimateModelVersion == EstimationEngine.MODEL_VERSION
-                    }
-                    .map { it.packageName to it.hourStartEpoch }
-                    .toSet()
-                val deviceHoursEstimatedToday = recoveredDevs
-                    .filter {
-                        (it.estimatedAtMs ?: 0L) >= estimateDayStartMs &&
-                            it.estimateModelVersion == EstimationEngine.MODEL_VERSION
-                    }
-                    .map { it.hourStartEpoch }
-                    .toSet()
-                val previousEstimatedAppsByKey = estDao.getAllEstimatedHourlyAppsSync()
-                    .associateBy { it.packageName to it.hourStartEpoch }
-                val previousEstimatedDevicesByHour = estDao.getAllEstimatedHourlyDevicesSync()
-                    .associateBy { it.hourStartEpoch }
-
-                fun preserveSameDayAppEstimate(fresh: EstimatedHourlyAppEntity): EstimatedHourlyAppEntity {
-                    val key = fresh.packageName to fresh.hourStartEpoch
-                    val previous = previousEstimatedAppsByKey[key]
-                    if (key !in appHoursEstimatedToday || previous == null) return fresh
-                    return fresh.copy(
-                        attributedMah = previous.attributedMah,
-                        attributedEnergyJ = previous.attributedEnergyJ,
-                        measurementQuality = previous.measurementQuality,
-                        confidence = previous.confidence,
-                        sourceTier = previous.sourceTier,
-                        modelVersion = previous.modelVersion,
-                        computedAtMs = previous.computedAtMs
-                    )
-                }
-
-                fun preserveSameDayDeviceEstimate(fresh: EstimatedHourlyDeviceEntity): EstimatedHourlyDeviceEntity {
-                    val previous = previousEstimatedDevicesByHour[fresh.hourStartEpoch]
-                    if (fresh.hourStartEpoch !in deviceHoursEstimatedToday || previous == null) return fresh
-                    return fresh.copy(
-                        wholeDeviceDischargeMah = previous.wholeDeviceDischargeMah,
-                        screenOnDischargeMah = previous.screenOnDischargeMah,
-                        screenOffDischargeMah = previous.screenOffDischargeMah,
-                        appAttributedMah = previous.appAttributedMah,
-                        unallocatedMah = previous.unallocatedMah,
-                        reconciliationAdjustmentMah = previous.reconciliationAdjustmentMah,
-                        totalEnergyJ = previous.totalEnergyJ,
-                        screenOffEnergyJ = previous.screenOffEnergyJ,
-                        quality = previous.quality,
-                        confidence = previous.confidence,
-                        modelVersion = previous.modelVersion,
-                        computedAtMs = previous.computedAtMs
-                    )
-                }
-
-                val stableAppEstimateRows = freshlyComputedResult.appRows.map(::preserveSameDayAppEstimate)
-                val stableDeviceEstimateRows = freshlyComputedResult.deviceRows.map(::preserveSameDayDeviceEstimate)
-                val result = freshlyComputedResult.copy(
-                    appRows = stableAppEstimateRows,
-                    deviceRows = stableDeviceEstimateRows,
-                    dailyRows = EstimationEngine.rebuildEstimatedDaily(
-                        appRows = stableAppEstimateRows,
-                        deviceRows = stableDeviceEstimateRows
-                    )
+                    measuredAppNetByKey = measuredAppNetByKey
                 )
 
                 // Upsert profiles first
@@ -759,15 +561,7 @@ class EstimationCoordinator(
                 val tbDevsByDate = unsealedResultTbDevs.groupBy { it.localDate }
                 val dailiesByDate: Map<String, EstimatedDailyEntity> = result.dailyRows.associateBy { it.localDate }
 
-                val recoveredAppDates = recoveredApps
-                    .filter { it.hourStartEpoch >= sealedUntilMs }
-                    .map { it.localDate }
-                    .toSet()
-                val recoveredDeviceDates = recoveredDevs
-                    .filter { it.hourStartEpoch >= sealedUntilMs }
-                    .map { it.localDate }
-                    .toSet()
-                val allRecoveredDates = (appsByDate.keys + devsByDate.keys + recoveredAppDates + recoveredDeviceDates).sorted()
+                val allRecoveredDates = (appsByDate.keys + devsByDate.keys).sorted()
                 val existingDates = estDao.getAllEstimatedDailySync().map { it.localDate }.toSet()
                 val orphanedDates = (existingDates - allRecoveredDates.toSet())
                     .filter { sealedDateBoundary == null || it >= sealedDateBoundary }
@@ -795,65 +589,6 @@ class EstimationCoordinator(
                     val dTbApps = tbAppsByDate[date].orEmpty()
                     val dTbDevs = tbDevsByDate[date].orEmpty()
                     val dDaily = dailiesByDate[date]
-                    val appEstimateByKey = dApps.associateBy { it.packageName to it.hourStartEpoch }
-                    val recoveredAppMetricRows = recoveredApps
-                        .filter { it.localDate == date && it.hourStartEpoch >= sealedUntilMs }
-                        .mapNotNull { recovered ->
-                            val estimate = appEstimateByKey[recovered.packageName to recovered.hourStartEpoch]
-                                ?: return@mapNotNull null
-                            recovered.copy(
-                                // Historical OS UsageEvents cannot establish whether the phone was charging.
-                                onBatteryForegroundMs = null,
-                                chargingForegroundMs = null,
-                                launchCount = estimate.launchCount,
-                                attributedMah = estimate.attributedMah,
-                                attributedEnergyJ = estimate.attributedEnergyJ,
-                                wifiRxBytes = estimate.wifiRxBytes ?: recovered.wifiRxBytes,
-                                wifiTxBytes = estimate.wifiTxBytes ?: recovered.wifiTxBytes,
-                                mobileRxBytes = estimate.mobileRxBytes ?: recovered.mobileRxBytes,
-                                mobileTxBytes = estimate.mobileTxBytes ?: recovered.mobileTxBytes,
-                                estimateConfidence = estimate.confidence,
-                                estimateSourceTier = estimate.sourceTier,
-                                estimateModelVersion = estimate.modelVersion,
-                                estimatedAtMs = estimate.computedAtMs
-                            )
-                        }
-                    val recoveredDeviceByHour = recoveredDevs
-                        .filter { it.localDate == date && it.hourStartEpoch >= sealedUntilMs }
-                        .associateBy { it.hourStartEpoch }
-                    val recoveredDeviceMetricRows = dDevs.map { estimate ->
-                        val recovered = recoveredDeviceByHour[estimate.hourStartEpoch]
-                        RecoveredHourlyDeviceScreenEntity(
-                            hourStartEpoch = estimate.hourStartEpoch,
-                            localDate = estimate.localDate,
-                            year = estimate.year,
-                            month = estimate.month,
-                            dayOfMonth = estimate.dayOfMonth,
-                            hourOfDay = estimate.hourOfDay,
-                            screenOnMs = recovered?.screenOnMs ?: estimate.screenOnMs,
-                            screenOffMs = recovered?.screenOffMs ?: estimate.screenOffMs,
-                            source = recovered?.source ?: com.example.data.db.MeasurementQuality.RECOVERED,
-                            updatedAtMs = recovered?.updatedAtMs ?: nowMs,
-                            osScreenOnMs = recovered?.osScreenOnMs ?: 0L,
-                            wholeDeviceDischargeMah = estimate.wholeDeviceDischargeMah,
-                            screenOnDischargeMah = estimate.screenOnDischargeMah,
-                            screenOffDischargeMah = estimate.screenOffDischargeMah,
-                            appAttributedMah = estimate.appAttributedMah,
-                            unallocatedMah = estimate.unallocatedMah,
-                            reconciliationAdjustmentMah = estimate.reconciliationAdjustmentMah,
-                            totalEnergyJ = estimate.totalEnergyJ,
-                            screenOffEnergyJ = estimate.screenOffEnergyJ,
-                            wifiRxBytes = estimate.wifiRxBytes ?: recovered?.wifiRxBytes,
-                            wifiTxBytes = estimate.wifiTxBytes ?: recovered?.wifiTxBytes,
-                            mobileRxBytes = estimate.mobileRxBytes ?: recovered?.mobileRxBytes,
-                            mobileTxBytes = estimate.mobileTxBytes ?: recovered?.mobileTxBytes,
-                            estimateConfidence = estimate.confidence,
-                            estimateModelVersion = estimate.modelVersion,
-                            estimatedAtMs = estimate.computedAtMs,
-                            screenOnIntervalsCompact = recovered?.screenOnIntervalsCompact,
-                            screenOffIntervalsCompact = recovered?.screenOffIntervalsCompact
-                        )
-                    }
                     db.withTransaction {
                         estDao.replaceDayEstimates(
                             localDate = date,
@@ -863,47 +598,18 @@ class EstimationCoordinator(
                             tbAppRows = dTbApps,
                             tbDeviceRows = dTbDevs
                         )
-                        if (recoveredAppMetricRows.isNotEmpty()) {
-                            recDao.upsertRecoveredHourlyApps(recoveredAppMetricRows)
-                        }
-                        if (recoveredDeviceMetricRows.isNotEmpty()) {
-                            recDao.upsertRecoveredHourlyDevices(recoveredDeviceMetricRows)
-                        }
                     }
                     rowsWritten += dApps.size + dDevs.size + dTbApps.size + dTbDevs.size + (if (dDaily != null) 1 else 0)
                 }
 
-                // Persist network-only H rows and network corrections after battery estimation writes.
-                // Merge into the latest row so this operation cannot erase an estimate committed above.
-                if (networkRecoveredAppRows.isNotEmpty()) {
-                    val latestByKey = recDao.getAllRecoveredHourlyAppsSync()
-                        .associateBy { it.packageName to it.hourStartEpoch }
-                    val networkRowsToWrite = networkRecoveredAppRows.map { networkRow ->
-                        val latest = latestByKey[networkRow.packageName to networkRow.hourStartEpoch] ?: networkRow
-                        latest.copy(
-                            wifiRxBytes = networkRow.wifiRxBytes,
-                            wifiTxBytes = networkRow.wifiTxBytes,
-                            mobileRxBytes = networkRow.mobileRxBytes,
-                            mobileTxBytes = networkRow.mobileTxBytes,
-                            updatedAtMs = maxOf(latest.updatedAtMs, networkRow.updatedAtMs)
-                        )
-                    }
-                    recDao.upsertRecoveredHourlyApps(networkRowsToWrite)
-                }
-                if (deviceNetworkTouchedHours.isNotEmpty()) {
-                    val latestByHour = recDao.getAllRecoveredHourlyDeviceSync().associateBy { it.hourStartEpoch }
-                    val cleanedDeviceRows = recoveredDevs.filter { it.hourStartEpoch in deviceNetworkTouchedHours }
-                        .mapNotNull { cleaned ->
-                            val latest = latestByHour[cleaned.hourStartEpoch] ?: return@mapNotNull null
-                            latest.copy(
-                                wifiRxBytes = cleaned.wifiRxBytes,
-                                wifiTxBytes = cleaned.wifiTxBytes,
-                                mobileRxBytes = cleaned.mobileRxBytes,
-                                mobileTxBytes = cleaned.mobileTxBytes
-                            )
-                        }
-                    if (cleanedDeviceRows.isNotEmpty()) recDao.upsertRecoveredHourlyDevices(cleanedDeviceRows)
-                }
+                // Sync recovered OS network bytes and estimated battery metrics directly into unsealed H rows.
+                syncEstimatesAndNetworkIntoRecoveredTables(
+                    recDao = recDao,
+                    sealedUntilMs = sealedUntilMs,
+                    estApps = unsealedResultApps,
+                    estDevs = unsealedResultDevs,
+                    nowMs = nowMs
+                )
 
                 if (!timedOut) {
                     lastInputFingerprint = currentFingerprint
@@ -1025,6 +731,206 @@ class EstimationCoordinator(
         )
     }
 
+    private suspend fun fetchOsNetworkByHour(targetHours: Set<Long>): Map<Long, OsNetworkHourSnapshot> {
+        val provider = osNetworkHistoryProvider ?: return emptyMap()
+        if (targetHours.isEmpty()) return emptyMap()
+        val minH = targetHours.minOrNull() ?: return emptyMap()
+        val maxH = targetHours.maxOrNull() ?: return emptyMap()
+        val maxEnd = maxH + ScreenTimeReconciler.hourLengthMs(maxH)
+        return try {
+            provider.invoke(minH, maxEnd, targetHours)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private suspend fun fetchOsNetworkByAppHourFallback(
+        recoveredApps: List<RecoveredHourlyAppScreenEntity>,
+        sealedUntilMs: Long,
+        isMissingAnyNetField: (Long) -> Boolean,
+        startWall: Long
+    ): Map<Pair<String, Long>, OsNetworkHourBytes> {
+        val provider = osNetworkProvider ?: return emptyMap()
+        val out = mutableMapOf<Pair<String, Long>, OsNetworkHourBytes>()
+        for (r in recoveredApps) {
+            if (r.isSealed || r.hourStartEpoch < sealedUntilMs) continue
+            if (!isMissingAnyNetField(r.hourStartEpoch)) continue
+            if (System.currentTimeMillis() - startWall > timeBudgetMs / 2) break
+            val osBytes = try {
+                provider.invoke(
+                    r.packageName,
+                    r.hourStartEpoch,
+                    r.hourStartEpoch + ScreenTimeReconciler.hourLengthMs(r.hourStartEpoch)
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (osBytes != null && osBytes.hasAnyValue) {
+                out[r.packageName to r.hourStartEpoch] = osBytes
+            }
+        }
+        return out
+    }
+
+    /**
+     * Synchronizes recovered OS network bytes and estimated battery metrics directly into
+     * unsealed H tables (`recovered_hourly_app_screen` / `recovered_hourly_device_screen`),
+     * preserving screen durations, sessions, and sealed rows immutably.
+     */
+    private suspend fun syncEstimatesAndNetworkIntoRecoveredTables(
+        recDao: com.example.data.db.RecoveredScreenDao,
+        sealedUntilMs: Long,
+        estApps: List<com.example.data.db.EstimatedHourlyAppEntity>,
+        estDevs: List<com.example.data.db.EstimatedHourlyDeviceEntity>,
+        nowMs: Long
+    ): Int {
+        val touchedHours = (estApps.map { it.hourStartEpoch } + estDevs.map { it.hourStartEpoch })
+            .filter { it >= sealedUntilMs }
+        if (touchedHours.isEmpty()) return 0
+        val minH = touchedHours.minOrNull() ?: return 0
+        val maxH = touchedHours.maxOrNull() ?: return 0
+
+        var synced = 0
+        db.withTransaction {
+            val existingApps = recDao.getRecoveredHourlyAppsInEpochRangeSync(minH, maxH)
+                .associateBy { it.packageName to it.hourStartEpoch }
+            val existingDevs = recDao.getRecoveredHourlyDeviceInEpochRangeSync(minH, maxH)
+                .associateBy { it.hourStartEpoch }
+
+            val appsToUpsert = mutableListOf<RecoveredHourlyAppScreenEntity>()
+            for (est in estApps) {
+                if (est.hourStartEpoch < sealedUntilMs) continue
+                val ex = existingApps[est.packageName to est.hourStartEpoch]
+                if (ex?.isSealed == true) continue
+                val hasEstBattery = est.attributedMah != null || est.attributedEnergyJ != null
+                if (ex != null) {
+                    appsToUpsert.add(
+                        ex.copy(
+                            onBatteryForegroundMs = if (hasEstBattery) est.onBatteryForegroundMs else ex.onBatteryForegroundMs,
+                            chargingForegroundMs = if (hasEstBattery) est.chargingForegroundMs else ex.chargingForegroundMs,
+                            launchCount = if (hasEstBattery) est.launchCount else ex.launchCount,
+                            attributedMah = est.attributedMah ?: ex.attributedMah,
+                            attributedEnergyJ = est.attributedEnergyJ ?: ex.attributedEnergyJ,
+                            wifiRxBytes = est.wifiRxBytes ?: ex.wifiRxBytes,
+                            wifiTxBytes = est.wifiTxBytes ?: ex.wifiTxBytes,
+                            mobileRxBytes = est.mobileRxBytes ?: ex.mobileRxBytes,
+                            mobileTxBytes = est.mobileTxBytes ?: ex.mobileTxBytes,
+                            measurementQuality = if (hasEstBattery) MeasurementQuality.RECOVERY_ESTIMATED else ex.measurementQuality,
+                            confidence = if (hasEstBattery) est.confidence else ex.confidence,
+                            sourceTier = if (hasEstBattery) est.sourceTier else ex.sourceTier,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                } else {
+                    val hasNet = est.wifiRxBytes != null || est.wifiTxBytes != null ||
+                        est.mobileRxBytes != null || est.mobileTxBytes != null
+                    if (hasNet || hasEstBattery) {
+                        appsToUpsert.add(
+                            RecoveredHourlyAppScreenEntity(
+                                packageName = est.packageName,
+                                hourStartEpoch = est.hourStartEpoch,
+                                localDate = est.localDate,
+                                year = est.year,
+                                month = est.month,
+                                dayOfMonth = est.dayOfMonth,
+                                hourOfDay = est.hourOfDay,
+                                totalForegroundMs = est.totalForegroundMs,
+                                onBatteryForegroundMs = est.onBatteryForegroundMs,
+                                chargingForegroundMs = est.chargingForegroundMs,
+                                sessionCount = est.sessionCount,
+                                launchCount = est.launchCount,
+                                attributedMah = est.attributedMah,
+                                attributedEnergyJ = est.attributedEnergyJ,
+                                wifiRxBytes = est.wifiRxBytes,
+                                wifiTxBytes = est.wifiTxBytes,
+                                mobileRxBytes = est.mobileRxBytes,
+                                mobileTxBytes = est.mobileTxBytes,
+                                measurementQuality = if (hasEstBattery) MeasurementQuality.RECOVERY_ESTIMATED else MeasurementQuality.RECOVERED,
+                                isSealed = false,
+                                confidence = est.confidence,
+                                sourceTier = est.sourceTier,
+                                updatedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+            }
+
+            val devsToUpsert = mutableListOf<RecoveredHourlyDeviceScreenEntity>()
+            for (est in estDevs) {
+                if (est.hourStartEpoch < sealedUntilMs) continue
+                val ex = existingDevs[est.hourStartEpoch]
+                if (ex?.isSealed == true) continue
+                val hasEstBattery = est.wholeDeviceDischargeMah != null || est.screenOffDischargeMah != null || est.totalEnergyJ != null
+                if (ex != null) {
+                    devsToUpsert.add(
+                        ex.copy(
+                            wholeDeviceDischargeMah = est.wholeDeviceDischargeMah ?: ex.wholeDeviceDischargeMah,
+                            screenOnDischargeMah = est.screenOnDischargeMah ?: ex.screenOnDischargeMah,
+                            screenOffDischargeMah = est.screenOffDischargeMah ?: ex.screenOffDischargeMah,
+                            appAttributedMah = est.appAttributedMah ?: ex.appAttributedMah,
+                            unallocatedMah = est.unallocatedMah ?: ex.unallocatedMah,
+                            reconciliationAdjustmentMah = est.reconciliationAdjustmentMah ?: ex.reconciliationAdjustmentMah,
+                            totalEnergyJ = est.totalEnergyJ ?: ex.totalEnergyJ,
+                            screenOffEnergyJ = est.screenOffEnergyJ ?: ex.screenOffEnergyJ,
+                            wifiRxBytes = est.wifiRxBytes ?: ex.wifiRxBytes,
+                            wifiTxBytes = est.wifiTxBytes ?: ex.wifiTxBytes,
+                            mobileRxBytes = est.mobileRxBytes ?: ex.mobileRxBytes,
+                            mobileTxBytes = est.mobileTxBytes ?: ex.mobileTxBytes,
+                            quality = if (hasEstBattery) MeasurementQuality.RECOVERY_ESTIMATED else ex.quality,
+                            confidence = if (hasEstBattery) est.confidence else ex.confidence,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                } else {
+                    val hasNet = est.wifiRxBytes != null || est.wifiTxBytes != null ||
+                        est.mobileRxBytes != null || est.mobileTxBytes != null
+                    if (hasNet || hasEstBattery) {
+                        devsToUpsert.add(
+                            RecoveredHourlyDeviceScreenEntity(
+                                hourStartEpoch = est.hourStartEpoch,
+                                localDate = est.localDate,
+                                year = est.year,
+                                month = est.month,
+                                dayOfMonth = est.dayOfMonth,
+                                hourOfDay = est.hourOfDay,
+                                screenOnMs = est.screenOnMs,
+                                screenOffMs = est.screenOffMs,
+                                wholeDeviceDischargeMah = est.wholeDeviceDischargeMah,
+                                screenOnDischargeMah = est.screenOnDischargeMah,
+                                screenOffDischargeMah = est.screenOffDischargeMah,
+                                appAttributedMah = est.appAttributedMah,
+                                unallocatedMah = est.unallocatedMah,
+                                reconciliationAdjustmentMah = est.reconciliationAdjustmentMah,
+                                totalEnergyJ = est.totalEnergyJ,
+                                screenOffEnergyJ = est.screenOffEnergyJ,
+                                wifiRxBytes = est.wifiRxBytes,
+                                wifiTxBytes = est.wifiTxBytes,
+                                mobileRxBytes = est.mobileRxBytes,
+                                mobileTxBytes = est.mobileTxBytes,
+                                quality = if (hasEstBattery) MeasurementQuality.RECOVERY_ESTIMATED else MeasurementQuality.RECOVERED,
+                                isSealed = false,
+                                osScreenOnMs = 0L,
+                                confidence = est.confidence,
+                                updatedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (appsToUpsert.isNotEmpty()) {
+                recDao.upsertRecoveredHourlyApps(appsToUpsert)
+                synced += appsToUpsert.size
+            }
+            if (devsToUpsert.isNotEmpty()) {
+                recDao.upsertRecoveredHourlyDevices(devsToUpsert)
+                synced += devsToUpsert.size
+            }
+        }
+        return synced
+    }
+
     private fun computeInputFingerprint(
         deviceProfileFingerprint: String,
         appProfiles: Map<String, com.example.data.db.AppEstimationProfileEntity>,
@@ -1032,13 +938,12 @@ class EstimationCoordinator(
         recoveredDevs: List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>,
         measuredWifiHours: Set<Long>,
         measuredMobileHours: Set<Long>,
-        measuredWifiRxHours: Set<Long>,
-        measuredWifiTxHours: Set<Long>,
-        measuredMobileRxHours: Set<Long>,
-        measuredMobileTxHours: Set<Long>,
-        measuredAppNetworkByHour: Map<Pair<String, Long>, OsNetworkHourBytes>,
         measuredDevOnByHour: Map<Long, Long>,
-        measuredAppSumByHour: Map<Long, Long>
+        measuredAppSumByHour: Map<Long, Long>,
+        measuredWifiRxHours: Set<Long> = measuredWifiHours,
+        measuredWifiTxHours: Set<Long> = measuredWifiHours,
+        measuredMobileRxHours: Set<Long> = measuredMobileHours,
+        measuredMobileTxHours: Set<Long> = measuredMobileHours
     ): String {
         val sb = StringBuilder(2048)
         sb.append("v=").append(EstimationEngine.MODEL_VERSION).append('|')
@@ -1049,38 +954,22 @@ class EstimationCoordinator(
         sb.append('|')
         recoveredApps.sortedWith(compareBy({ it.hourStartEpoch }, { it.packageName })).forEach { r ->
             sb.append("ra=").append(r.hourStartEpoch).append(':').append(r.packageName)
-                .append(':').append(r.totalForegroundMs).append(':').append(r.sessionCount)
-                .append(':').append(r.wifiRxBytes ?: -1L).append(',').append(r.wifiTxBytes ?: -1L)
-                .append(',').append(r.mobileRxBytes ?: -1L).append(',').append(r.mobileTxBytes ?: -1L).append(';')
+                .append(':').append(r.totalForegroundMs).append(':').append(r.sessionCount).append(';')
         }
         sb.append('|')
         recoveredDevs.sortedBy { it.hourStartEpoch }.forEach { d ->
             sb.append("rd=").append(d.hourStartEpoch).append(':').append(d.screenOnMs)
-                .append(':').append(d.screenOffMs).append(':').append(d.osScreenOnMs)
-                .append(':').append(d.wifiRxBytes ?: -1L).append(',').append(d.wifiTxBytes ?: -1L)
-                .append(',').append(d.mobileRxBytes ?: -1L).append(',').append(d.mobileTxBytes ?: -1L).append(';')
+                .append(':').append(d.screenOffMs).append(':').append(d.osScreenOnMs).append(';')
         }
         sb.append('|')
-        val netHours = (measuredWifiHours + measuredMobileHours + measuredWifiRxHours +
-            measuredWifiTxHours + measuredMobileRxHours + measuredMobileTxHours).sorted()
+        val netHours = (measuredWifiRxHours + measuredWifiTxHours + measuredMobileRxHours + measuredMobileTxHours).sorted()
         for (h in netHours) {
             sb.append("mn=").append(h).append(':')
-                .append(if (h in measuredWifiHours) '1' else '0')
-                .append(if (h in measuredMobileHours) '1' else '0')
                 .append(if (h in measuredWifiRxHours) '1' else '0')
                 .append(if (h in measuredWifiTxHours) '1' else '0')
                 .append(if (h in measuredMobileRxHours) '1' else '0')
                 .append(if (h in measuredMobileTxHours) '1' else '0').append(';')
         }
-        sb.append('|')
-        measuredAppNetworkByHour.entries.sortedWith(compareBy({ it.key.second }, { it.key.first }))
-            .forEach { (key, net) ->
-                sb.append("man=").append(key.second).append(':').append(key.first).append(':')
-                    .append(net.wifiRxBytes ?: -1L).append(',')
-                    .append(net.wifiTxBytes ?: -1L).append(',')
-                    .append(net.mobileRxBytes ?: -1L).append(',')
-                    .append(net.mobileTxBytes ?: -1L).append(';')
-            }
         sb.append('|')
         measuredDevOnByHour.entries.sortedBy { it.key }.forEach { (h, ms) ->
             sb.append("md=").append(h).append(':').append(ms).append(';')

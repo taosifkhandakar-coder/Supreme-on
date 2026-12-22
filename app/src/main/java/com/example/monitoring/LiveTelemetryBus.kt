@@ -97,9 +97,7 @@ data class LiveNetworkSnapshot(
     val todayTetheringWifiRxBytes: Long? = null,
     val todayTetheringWifiTxBytes: Long? = null,
     val todayTetheringMobileRxBytes: Long? = null,
-    val todayTetheringMobileTxBytes: Long? = null,
-    val wifiDeviceSummaryAvailable: Boolean = false,
-    val mobileDeviceSummaryAvailable: Boolean = false
+    val todayTetheringMobileTxBytes: Long? = null
 )
 
 data class Mode4SessionMetrics(
@@ -255,6 +253,66 @@ class LiveTelemetryBus {
      */
     @Volatile
     var restoreQuiesceHandler: (suspend (suspend (cutoffMs: Long) -> Unit) -> Unit)? = null
+
+    /**
+     * Direct in-process reset hook registered by SupremeMonitoringService.
+     * Invoked when the user deletes history so stale in-memory screen-on, foreground,
+     * and battery session accumulators never bleed back into Measured totals after delete.
+     */
+    @Volatile
+    var historyResetHandler: (suspend (category: String, loDate: String, hiDate: String, nowMs: Long) -> Unit)? = null
+
+    fun resetLiveCountersForDelete(todayDate: String, resetScreenTime: Boolean, resetAppUsage: Boolean, resetBattery: Boolean) {
+        if (resetScreenTime) {
+            _todayScreenOnMs.value = 0L
+            _liveOpenHourlyScreenOnMs.value = List(24) { 0L }
+            _todayCounters.value = _todayCounters.value.copy(
+                localDate = todayDate,
+                screenOnMs = 0L
+            )
+        }
+        if (resetAppUsage) {
+            _foreground.value = _foreground.value.copy(
+                activeSessionElapsedMs = 0L,
+                activeSessionMah = 0.0,
+                activeSessionEnergyJ = 0.0,
+                currentAppTodayMah = 0.0,
+                currentAppTodayEnergyJ = 0.0,
+                currentAppTodayFgMs = 0L,
+                currentAppTodayOnBatteryMs = 0L,
+                currentAppTodaySampleCount = 0,
+                currentAppTodayAvgPowerW = null,
+                currentAppAvgPower1mW = null,
+                currentAppAvgPower5mW = null
+            )
+            _todayCounters.value = _todayCounters.value.copy(
+                localDate = todayDate,
+                totalAppAttributedMah = 0.0,
+                totalAppAttributedEnergyJ = 0.0,
+                totalAppOnBatteryMs = 0L,
+                allAppAvgPowerW = null
+            )
+            _todayAllAppAvgPowerW.value = null
+        }
+        if (resetBattery) {
+            _todayScreenOnMah.value = null
+            _battery.value = _battery.value.copy(
+                activeSessionDeltaMah = null,
+                activeSessionEnergyJ = null,
+                activeSessionDurationMs = 0L
+            )
+            _dischargeLedger.value = DischargePowerLedger()
+            _todayCounters.value = _todayCounters.value.copy(
+                localDate = todayDate,
+                screenOnMah = null,
+                screenOnEnergyJ = 0.0,
+                screenOnCoveredMs = 0L,
+                screenOnValidIntervals = 0,
+                totalDischargeMah = null,
+                totalDischargeEnergyJ = 0.0
+            )
+        }
+    }
 
     /**
      * Direct in-process preview hook for the compact relative mobile data warning side overlay.

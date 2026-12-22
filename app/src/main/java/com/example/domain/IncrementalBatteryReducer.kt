@@ -158,25 +158,34 @@ object IncrementalBatteryReducer {
         sessionId: Long,
         samples: List<RawBatterySampleEntity>,
         isCharging: Boolean,
-        nowMs: Long = samples.maxOfOrNull { it.timestamp } ?: 0L
+        nowMs: Long = samples.maxOfOrNull { it.timestamp } ?: 0L,
+        boundaryScreenOffMah: Double? = null,
+        boundaryScreenOffEnergyJ: Double? = null,
+        screenOffMahUnavailable: Boolean = false,
+        screenOffIntervalCount: Int = 0
     ): BatterySessionCheckpointEntity {
         if (samples.isEmpty()) {
-            return emptyCheckpoint(sessionId, isCharging, nowMs)
+            return emptyCheckpoint(sessionId, isCharging, nowMs).copy(
+                boundaryScreenOffMah = boundaryScreenOffMah,
+                boundaryScreenOffEnergyJ = boundaryScreenOffEnergyJ,
+                screenOffMahUnavailable = screenOffMahUnavailable,
+                screenOffIntervalCount = screenOffIntervalCount
+            )
         }
         val sorted = if (samples.size > 1) {
             samples.sortedWith(compareBy<RawBatterySampleEntity> { it.timestamp }.thenBy { it.id })
         } else {
             samples
         }
-        val peakPowerW = if (isCharging) {
-            sorted.maxOfOrNull { it.powerWatts?.takeIf { p -> p >= 0.0 } ?: 0.0 } ?: 0.0
-        } else {
-            sorted.maxOfOrNull { it.powerWatts?.takeIf { p -> p >= 0.0 } ?: 0.0 } ?: 0.0
-        }
+        val peakPowerW = sorted.maxOfOrNull { it.powerWatts?.takeIf { p -> p >= 0.0 } ?: 0.0 } ?: 0.0
         val thresholdW = computeIdleThresholdW(peakPowerW)
         var state = emptyCheckpoint(sessionId, isCharging, nowMs).copy(
             peakPowerW = peakPowerW,
-            evaluatedThresholdW = thresholdW
+            evaluatedThresholdW = thresholdW,
+            boundaryScreenOffMah = boundaryScreenOffMah,
+            boundaryScreenOffEnergyJ = boundaryScreenOffEnergyJ,
+            screenOffMahUnavailable = screenOffMahUnavailable,
+            screenOffIntervalCount = screenOffIntervalCount
         )
         for (s in sorted) {
             state = applySampleWithFixedThreshold(
@@ -548,11 +557,11 @@ object IncrementalBatteryReducer {
         }
         return IntervalContribution(
             dtMs = dt,
-            isScreenOn = cur.isScreenOn,
+            isScreenOn = prevState.prevIsScreenOn,
             hasEnergy = hasEnergy,
             energyJ = eJ,
-            hasMah = stepMah != null && cur.gapBeforeMs <= 0L && !cur.excludeMahFromAttribution,
-            mah = if (cur.gapBeforeMs <= 0L && !cur.excludeMahFromAttribution) stepMah ?: 0.0 else 0.0
+            hasMah = stepMah != null,
+            mah = stepMah ?: 0.0
         )
     }
 

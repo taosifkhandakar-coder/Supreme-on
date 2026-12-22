@@ -65,7 +65,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.data.db.NetworkTotalsSource
 import com.example.domain.AppNetworkSortBy
 import com.example.domain.AppNetworkTransportFilter
 import com.example.domain.IntervalAppUsageSummary
@@ -259,66 +258,34 @@ fun NetworkScreen(
         else -> signalListState
     }
 
-    val todayOnly = activeRange.startDate == TimeAndFormatUtils.todayLocalDate() &&
-        activeRange.endDate == TimeAndFormatUtils.todayLocalDate()
-    val todayDailyRow = dailyRows.firstOrNull { it.localDate == TimeAndFormatUtils.todayLocalDate() }
-    val liveSnapshotAvailable = overviewLiveNet?.statsAvailable == true
-    val wifiDailySource = todayDailyRow?.wifiNetworkTotalsSource
-        ?: todayDailyRow?.networkTotalsSource ?: NetworkTotalsSource.HOURLY_ROLLUP
-    val mobileDailySource = todayDailyRow?.mobileNetworkTotalsSource
-        ?: todayDailyRow?.networkTotalsSource ?: NetworkTotalsSource.HOURLY_ROLLUP
-    fun useLiveTransportToday(
-        deviceSummaryAvailable: Boolean,
-        liveValueAvailable: Boolean,
-        dailySource: String,
-        dailyValueMissing: Boolean
-    ): Boolean {
-        if (!todayOnly || !liveSnapshotAvailable || !liveValueAvailable) return false
-        if (deviceSummaryAvailable) return true
-        // Keep a prior whole-device snapshot when the OS temporarily exposes only UID fallback.
-        if ((dailySource == NetworkTotalsSource.OS_DEVICE_SUMMARY ||
-                dailySource == NetworkTotalsSource.OS_MIXED_SUMMARY) && !dailyValueMissing
-        ) return false
-        return true
-    }
-    val useLiveWifiToday = useLiveTransportToday(
-        overviewLiveNet?.wifiDeviceSummaryAvailable == true,
-        overviewLiveNet?.todayWifiRxBytes != null || overviewLiveNet?.todayWifiTxBytes != null,
-        wifiDailySource,
-        todayDailyRow?.wifiRxBytes == null && todayDailyRow?.wifiTxBytes == null
-    )
-    val useLiveMobileToday = useLiveTransportToday(
-        overviewLiveNet?.mobileDeviceSummaryAvailable == true,
-        overviewLiveNet?.todayMobileRxBytes != null || overviewLiveNet?.todayMobileTxBytes != null,
-        mobileDailySource,
-        todayDailyRow?.mobileRxBytes == null && todayDailyRow?.mobileTxBytes == null
-    )
+    // Overview daily/range aggregations (OS-reported via NetworkStatsManager, includes UID_TETHERING)
+    val wifiRx = dailyRows.mapNotNull { it.wifiRxBytes }.takeIf { it.isNotEmpty() }?.sum() ?: overviewLiveNet?.todayWifiRxBytes
+    val wifiTx = dailyRows.mapNotNull { it.wifiTxBytes }.takeIf { it.isNotEmpty() }?.sum() ?: overviewLiveNet?.todayWifiTxBytes
+    val mobRx = dailyRows.mapNotNull { it.mobileRxBytes }.takeIf { it.isNotEmpty() }?.sum() ?: overviewLiveNet?.todayMobileRxBytes
+    val mobTx = dailyRows.mapNotNull { it.mobileTxBytes }.takeIf { it.isNotEmpty() }?.sum() ?: overviewLiveNet?.todayMobileTxBytes
 
-    val wifiRx = if (useLiveWifiToday) overviewLiveNet?.todayWifiRxBytes
-        else dailyRows.mapNotNull { it.wifiRxBytes }.takeIf { it.isNotEmpty() }?.sum()
-            ?: overviewLiveNet?.todayWifiRxBytes
-    val wifiTx = if (useLiveWifiToday) overviewLiveNet?.todayWifiTxBytes
-        else dailyRows.mapNotNull { it.wifiTxBytes }.takeIf { it.isNotEmpty() }?.sum()
-            ?: overviewLiveNet?.todayWifiTxBytes
-    val mobRx = if (useLiveMobileToday) overviewLiveNet?.todayMobileRxBytes
-        else dailyRows.mapNotNull { it.mobileRxBytes }.takeIf { it.isNotEmpty() }?.sum()
-            ?: overviewLiveNet?.todayMobileRxBytes
-    val mobTx = if (useLiveMobileToday) overviewLiveNet?.todayMobileTxBytes
-        else dailyRows.mapNotNull { it.mobileTxBytes }.takeIf { it.isNotEmpty() }?.sum()
-            ?: overviewLiveNet?.todayMobileTxBytes
-
-    // UID_TETHERING is a subset of the whole-device transport totals, never a third transport.
+    // Extract Hotspot & Tethering strictly from genuine UID_TETHERING aggregates (never fabricated)
     val tetherRow = remember(appRows) {
         appRows.firstOrNull { it.packageName == NetworkAndUsageStatsReader.PKG_TETHERING }
     }
-    val rawTetherWifiRx = if (useLiveWifiToday) overviewLiveNet?.todayTetheringWifiRxBytes ?: 0L else tetherRow?.wifiRxBytes ?: 0L
-    val rawTetherWifiTx = if (useLiveWifiToday) overviewLiveNet?.todayTetheringWifiTxBytes ?: 0L else tetherRow?.wifiTxBytes ?: 0L
-    val rawTetherMobRx = if (useLiveMobileToday) overviewLiveNet?.todayTetheringMobileRxBytes ?: 0L else tetherRow?.mobileRxBytes ?: 0L
-    val rawTetherMobTx = if (useLiveMobileToday) overviewLiveNet?.todayTetheringMobileTxBytes ?: 0L else tetherRow?.mobileTxBytes ?: 0L
-    val tetherWifiRx = if (wifiRx != null) rawTetherWifiRx.coerceIn(0L, wifiRx.coerceAtLeast(0L)) else rawTetherWifiRx.coerceAtLeast(0L)
-    val tetherWifiTx = if (wifiTx != null) rawTetherWifiTx.coerceIn(0L, wifiTx.coerceAtLeast(0L)) else rawTetherWifiTx.coerceAtLeast(0L)
-    val tetherMobRx = if (mobRx != null) rawTetherMobRx.coerceIn(0L, mobRx.coerceAtLeast(0L)) else rawTetherMobRx.coerceAtLeast(0L)
-    val tetherMobTx = if (mobTx != null) rawTetherMobTx.coerceIn(0L, mobTx.coerceAtLeast(0L)) else rawTetherMobTx.coerceAtLeast(0L)
+    val todayOnly = activeRange.startDate == TimeAndFormatUtils.todayLocalDate() &&
+        activeRange.endDate == TimeAndFormatUtils.todayLocalDate()
+    val tetherWifiRx = maxOf(
+        tetherRow?.wifiRxBytes ?: 0L,
+        if (todayOnly) overviewLiveNet?.todayTetheringWifiRxBytes ?: 0L else 0L
+    )
+    val tetherWifiTx = maxOf(
+        tetherRow?.wifiTxBytes ?: 0L,
+        if (todayOnly) overviewLiveNet?.todayTetheringWifiTxBytes ?: 0L else 0L
+    )
+    val tetherMobRx = maxOf(
+        tetherRow?.mobileRxBytes ?: 0L,
+        if (todayOnly) overviewLiveNet?.todayTetheringMobileRxBytes ?: 0L else 0L
+    )
+    val tetherMobTx = maxOf(
+        tetherRow?.mobileTxBytes ?: 0L,
+        if (todayOnly) overviewLiveNet?.todayTetheringMobileTxBytes ?: 0L else 0L
+    )
     val totalTethering = tetherWifiRx + tetherWifiTx + tetherMobRx + tetherMobTx
 
     val totalRx = if (wifiRx == null && mobRx == null) null else (wifiRx ?: 0L) + (mobRx ?: 0L)
@@ -353,9 +320,10 @@ fun NetworkScreen(
     val billingCycleWindow = remember(settings.billingCycleStartDay) {
         MobileDataCycleEngine.resolveBillingCycleWindow(settings.billingCycleStartDay)
     }
-    val liveTodayMobileBytes = remember(todayOnly, mobRx, mobTx) {
-        if (todayOnly && (mobRx != null || mobTx != null)) {
-            (mobRx ?: 0L).coerceAtLeast(0L) + (mobTx ?: 0L).coerceAtLeast(0L)
+    val liveTodayMobileBytes = remember(overviewLiveNet) {
+        if (overviewLiveNet?.statsAvailable == true) {
+            (overviewLiveNet.todayMobileRxBytes ?: 0L).coerceAtLeast(0L) +
+                (overviewLiveNet.todayMobileTxBytes ?: 0L).coerceAtLeast(0L)
         } else null
     }
     val monthlyMobileUsed = remember(cycleDailyRows, billingCycleWindow, liveTodayMobileBytes) {
@@ -574,6 +542,9 @@ fun NetworkScreen(
                             val slices = buildList {
                                 add(tc.wifi to (totalWifi?.toDouble() ?: 0.0))
                                 add(tc.mobile to (totalMobile?.toDouble() ?: 0.0))
+                                if (totalTethering > 0L) {
+                                    add(tc.amber to totalTethering.toDouble())
+                                }
                             }
                             SegmentedDonutChart(
                                 slices = slices,
@@ -584,11 +555,7 @@ fun NetworkScreen(
                                 LegendDot(tc.wifi, "Wi-Fi: ${TimeAndFormatUtils.formatBytes(totalWifi)}")
                                 LegendDot(tc.mobile, "Mobile: ${TimeAndFormatUtils.formatBytes(totalMobile)}")
                                 if (totalTethering > 0L) {
-                                    Text(
-                                        text = "Hotspot ${TimeAndFormatUtils.formatBytes(totalTethering)} is included above, not added again.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tc.textMuted
-                                    )
+                                    LegendDot(tc.amber, "Tether: ${TimeAndFormatUtils.formatBytes(totalTethering)}")
                                 }
                             }
                         }

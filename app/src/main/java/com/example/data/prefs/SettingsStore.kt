@@ -179,7 +179,7 @@ data class SupremeSettings(
     val lastCleanupEpochMs: Long = 0L,
     val lastCleanupDeletedRows: Int = 0,
     val screenTimeDisplayMode: String = "COMPLETE", // COMPLETE (measured-only) or FULL (measured + recovered)
-    val includePreInstallHistory: Boolean = false,
+    val includePreInstallHistory: Boolean = true,
     val lastRecoveryEpochMs: Long = 0L,
     val lastRecoverySummary: String = "",
     val lastRecoveryEarliestEventMs: Long = 0L,
@@ -542,7 +542,7 @@ class SettingsStore(private val context: Context) {
             lastCleanupEpochMs = p[Keys.LAST_CLEANUP_MS] ?: 0L,
             lastCleanupDeletedRows = p[Keys.LAST_CLEANUP_ROWS] ?: 0,
             screenTimeDisplayMode = if (p[Keys.SCREEN_TIME_DISPLAY_MODE] == "FULL") "FULL" else "COMPLETE",
-            includePreInstallHistory = p[Keys.INCLUDE_PRE_INSTALL_HISTORY] ?: false,
+            includePreInstallHistory = p[Keys.INCLUDE_PRE_INSTALL_HISTORY] ?: true,
             lastRecoveryEpochMs = p[Keys.LAST_RECOVERY_EPOCH_MS] ?: 0L,
             lastRecoverySummary = p[Keys.LAST_RECOVERY_SUMMARY].orEmpty(),
             lastRecoveryEarliestEventMs = p[Keys.LAST_RECOVERY_EARLIEST_EVENT_MS] ?: 0L,
@@ -820,6 +820,13 @@ class SettingsStore(private val context: Context) {
     suspend fun markSealInitialSanitizeDone() {
         context.supremeSettingsDataStore.edit { prefs ->
             prefs[Keys.SEAL_INITIAL_SANITIZE_DONE] = true
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun resetForTesting() {
+        context.supremeSettingsDataStore.edit { prefs ->
+            prefs.clear()
         }
     }
 }

@@ -741,7 +741,9 @@ class BatteryMathAndTimeTest {
         assertNotNull(bd80.screenOffMinW)
         assertNotNull(bd80.screenOffAvgW)
         assertNotNull(bd80.screenOffMaxW)
-        assertEquals(10.0, bd80.screenOnAvgW!!, 0.05)
+        // With interval-start ownership (prev.isScreenOn), [t0+120s, t0+130s] (10W->15W, avg 12.5W)
+        // belongs to screen-ON: (12 * 10.0 + 1 * 12.5) / 13 = 10.1923 W
+        assertEquals(132.5 / 13.0, bd80.screenOnAvgW!!, 0.05)
         assertEquals(15.0, bd80.screenOffMinW!!, 0.01)
         assertEquals(17.0, bd80.screenOffMaxW!!, 0.01)
         assertEquals(16.0, bd80.screenOffAvgW!!, 0.15)

@@ -6,7 +6,7 @@
 - **Application Name:** `Supreme ON`
 - **Application ID:** `com.aistudio.supremeon.kxqvzm`
 - **Namespace:** `com.example`
-- **Min SDK:** 24 | **Target SDK:** 36 | **Compile SDK:** 36.1
+- **Min SDK:** 24 | **Target/Compile SDK:** 36
 - **Privacy:** No `INTERNET` permission. Accessibility uses `canRetrieveWindowContent = false`. `allowBackup="false"` keeps raw telemetry strictly local to the device unless explicitly exported.
 
 ## Key Capabilities
@@ -23,7 +23,7 @@
      - **Live/present metrics remain measured-only in both modes**: live current/voltage/power, runtime ETA, live drain rate, battery health & capacity, temperature, battery & charging sessions, USB and power-source history.
    - **Weekly provenance & Distribution comparison**: Missing days with recovered device screen-on time promote to `Recovered` in `Full` mode; `CONFIRMED_ZERO` days with conflicting recovered events remain `CONFIRMED_ZERO` and surface an explicit conflict warning. Weekly > Distribution includes a device-total vs. selected-app cumulative curve sharing identical timestamps and clamping app totals to device totals.
    - **Controls (`Settings`)**: Organized into a searchable 10-category hub with deep links, reusable `OperationReportView` (with Copy/Share and Backup History), and 3-tier **Delete & Reset** with inline scope chips, live row counts, dry-run impact counts, stale-backup nudge, and hold-to-confirm protection.
-4. **Battery Intelligence, Health & Sessions (`Battery`)**: Configurable 1s–60s + adaptive sampling, exact pre-screen-OFF/post-screen-ON charge-counter boundary mAh calculation (each OFF span is reserved once and excluded from overlapping sample mAh integration), 2-minute logical session continuation, charging plateau exclusion, >=20 percentage-point capacity & health estimation, permanent compressed session graphs, and measured-only drain/health rate tags.
+4. **Battery Intelligence, Health & Sessions (`Battery`)**: Configurable 1s–60s + adaptive sampling, screen-off boundary mAh calculation, 2-minute logical session continuation, charging plateau exclusion, >=20 percentage-point capacity & health estimation, permanent compressed session graphs, and measured-only drain/health rate tags.
 5. **Live & Historical Network Analytics (`Network`)**: Android `NetworkStatsManager` Wi-Fi & mobile download/upload tracking without VPN interception, independent **Wi-Fi** and **Mobile Data** live monitoring toggles, 2-minute reconnection grace window, per-app breakdowns, independent direction & transport (`All networks` / `Wi-Fi` / `Mobile`) cumulative curve filters, and monthly billing-cycle allowance alerts.
 6. **Independent USB & External Power (`Devices`)**: Event-driven USB peripheral tracking separate from AC/USB/Wireless power-source history, plus SAF CSV export.
 7. **Floating Overlays & Data Management (`Settings`)**: Customizable 4-mode Floating Timer and Floating Info Window with clean **Touchable** and **Untouchable** modes. Idempotent hourly/daily aggregation with 24-hour raw data cleanup, SHA-256 verified ZIP backup/restore preserving recovered provenance (excluding rebuildable estimates), Daily CSV export with separate `Measured`, `Recovered`, `Full`, `Provenance`, `HasConflictWithConfirmedZero`, `MeasuredMah`, `EstimatedMah`, `FullMah`, `EstimatedEnergyJ`, and `EstimateConfidence` columns, and 3-tier selective history deletion.
@@ -36,7 +36,3 @@ Android OEM skins (HyperOS/MIUI, Samsung One UI, OnePlus/Oppo/Vivo/Realme) can a
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
-
-### One-tap GitHub Actions build
-
-The repository also includes `.github/workflows/android-build.yml`. Upload the extracted project contents to a GitHub repository's root, commit them to `main` or `master`, then open **Actions → Android Build → Run workflow**. The workflow compiles the debug APK and attaches it as the **supreme-on-debug-apk** artifact. Full steps and the debug-signing note are in [`GITHUB_ACTIONS_BUILD.md`](GITHUB_ACTIONS_BUILD.md). The exact battery boundary accounting rule is documented in [`SCREEN_OFF_BOUNDARY_FIX.md`](SCREEN_OFF_BOUNDARY_FIX.md).
