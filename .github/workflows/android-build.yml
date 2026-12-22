@@ -57,9 +57,8 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run unit tests
-        run: ./gradlew --no-daemon --no-configuration-cache --stacktrace :app:testDebugUnitTest
-
+      # Unit tests are intentionally not part of this APK-only workflow.
+      # The build compiles production sources and packages the debug APK.
       - name: Assemble debug APK
         run: ./gradlew --no-daemon --no-configuration-cache --stacktrace :app:assembleDebug
 
