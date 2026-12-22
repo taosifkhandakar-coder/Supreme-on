@@ -44,7 +44,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         OperationReportEntity::class,
         BatterySessionCheckpointEntity::class
     ],
-    version = 13,
+    version = 16,
     exportSchema = false
 )
 abstract class SupremeOnDatabase : RoomDatabase() {
@@ -59,7 +59,7 @@ abstract class SupremeOnDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "supreme_on.db"
-        const val SCHEMA_VERSION = 12
+        const val SCHEMA_VERSION = 16
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -920,6 +920,32 @@ abstract class SupremeOnDatabase : RoomDatabase() {
             }
         }
 
+        /** Persists the exact OFF-boundary charge delta separately from sample-derived split weights. */
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryMah` REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
+        /** Distinguishes a valid zero-mAh boundary reading from a boundary that was unavailable. */
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryCaptured` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** Marks individual sample intervals owned by an exact screen-off boundary delta. */
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `raw_battery_samples` ADD COLUMN `excludeMahFromAttribution` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `battery_sessions` ADD COLUMN `screenOffBoundaryDurationMs` INTEGER NOT NULL DEFAULT 0")
+                // In schema 15, a captured boundary was used only when no intermediate OFF
+                // samples covered that session span, so the existing OFF duration is its best
+                // recoverable covered-duration value.
+                db.execSQL("UPDATE `battery_sessions` SET `screenOffBoundaryDurationMs` = `screenOffMs` WHERE `screenOffBoundaryCaptured` = 1")
+            }
+        }
+
         @Volatile
         private var INSTANCE: SupremeOnDatabase? = null
 
@@ -947,7 +973,10 @@ abstract class SupremeOnDatabase : RoomDatabase() {
                     MIGRATION_9_10,
                     MIGRATION_10_11,
                     MIGRATION_11_12,
-                    MIGRATION_12_13
+                    MIGRATION_12_13,
+                    MIGRATION_13_14,
+                    MIGRATION_14_15,
+                    MIGRATION_15_16
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

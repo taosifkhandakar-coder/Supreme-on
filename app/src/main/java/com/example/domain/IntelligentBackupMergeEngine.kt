@@ -2428,6 +2428,9 @@ object IntelligentBackupMergeEngine {
             screenOffMs = screenOffMs,
             screenOnMah = null,
             screenOffMah = null,
+            screenOffBoundaryMah = 0.0,
+            screenOffBoundaryDurationMs = 0L,
+            screenOffBoundaryCaptured = false,
             screenOnEnergyJ = breakdown.screenOnAvgW?.let { it * (screenOnMs / 1000.0) },
             screenOffEnergyJ = breakdown.screenOffAvgW?.let { it * (screenOffMs / 1000.0) },
             avgCurrentMa = breakdown.activeCurrentMa,
@@ -2478,7 +2481,8 @@ object IntelligentBackupMergeEngine {
                 isCharging = isCharging,
                 powerSource = parent.powerSource,
                 isScreenOn = pt.screenOn,
-                foregroundPackage = null
+                foregroundPackage = null,
+                excludeMahFromAttribution = pt.excludeMahFromAttribution
             )
         }
         return buildSplitSessionFromRawSamples(parent, subStart, subEnd, syntheticSamples, isCharging).copy(

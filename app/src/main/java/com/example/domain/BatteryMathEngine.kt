@@ -37,7 +37,8 @@ data class CompressedSamplePoint(
     val powerW: Double,
     val voltageV: Double,
     val tempC: Double,
-    val screenOn: Boolean
+    val screenOn: Boolean,
+    val excludeMahFromAttribution: Boolean = false
 )
 
 data class ChargingPowerBreakdown(
@@ -132,6 +133,66 @@ object BatteryMathEngine {
         if (totalEnergyJ == null || onBatteryMs < 1000L) return null
         val seconds = onBatteryMs / 1000.0
         return if (seconds > 0.0) totalEnergyJ / seconds else null
+    }
+
+    /**
+     * Allocates one session's measured mAh into exactly two buckets. The independently measured
+     * screen-off boundary amount is reserved first. Only OFF time not covered by a valid boundary
+     * pair participates in the remaining sample/stored/time fallback weights. The returned pair
+     * always sums to [totalMah] when it is known and non-negative.
+     */
+    fun resolveScreenOnOffMah(
+        totalMah: Double?,
+        sampleScreenOnMah: Double?,
+        sampleScreenOffMah: Double?,
+        storedScreenOnMah: Double?,
+        storedScreenOffMah: Double?,
+        screenOnMs: Long,
+        screenOffMs: Long,
+        screenOffBoundaryMah: Double,
+        screenOffBoundaryCaptured: Boolean = false,
+        screenOffBoundaryDurationMs: Long = 0L
+    ): Pair<Double?, Double?> {
+        val boundary = if (screenOffBoundaryCaptured) {
+            screenOffBoundaryMah.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        } else 0.0
+        if (totalMah == null || !totalMah.isFinite() || totalMah < 0.0) {
+            val storedOffRemainder = ((storedScreenOffMah ?: 0.0) - boundary).coerceAtLeast(0.0)
+            val offMeasured = sampleScreenOffMah ?: storedOffRemainder
+            val off = (boundary + offMeasured).takeIf {
+                it > 0.0 || storedScreenOffMah != null || sampleScreenOffMah != null || screenOffBoundaryCaptured
+            }
+            val on = sampleScreenOnMah ?: storedScreenOnMah
+            return on to off
+        }
+
+        val total = totalMah.coerceAtLeast(0.0)
+        val reservedOff = boundary.coerceAtMost(total)
+        val remainder = (total - reservedOff).coerceAtLeast(0.0)
+        val storedOffRemainder = ((storedScreenOffMah ?: 0.0) - boundary).coerceAtLeast(0.0)
+        val uncoveredOffMs = (screenOffMs.coerceAtLeast(0L) - screenOffBoundaryDurationMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+
+        val sampleOn = sampleScreenOnMah?.takeIf { it.isFinite() && it >= 0.0 }
+        val sampleOff = sampleScreenOffMah?.takeIf { it.isFinite() && it >= 0.0 }
+        val storedOn = storedScreenOnMah?.takeIf { it.isFinite() && it >= 0.0 }
+        val hasUsableSampleWeights = (sampleOn ?: 0.0) + (sampleOff ?: 0.0) > 0.0 &&
+            !((sampleOff ?: 0.0) == 0.0 && uncoveredOffMs > 0L)
+        val hasUsableStoredWeights = (storedOn ?: 0.0) + storedOffRemainder > 0.0 &&
+            !(storedOffRemainder == 0.0 && uncoveredOffMs > 0L)
+        val weights = when {
+            hasUsableSampleWeights -> (sampleOn ?: 0.0) to (sampleOff ?: 0.0)
+            hasUsableStoredWeights -> (storedOn ?: 0.0) to storedOffRemainder
+            screenOffBoundaryCaptured && uncoveredOffMs == 0L && screenOnMs > 0L -> screenOnMs.toDouble() to 0.0
+            screenOnMs.coerceAtLeast(0L) + uncoveredOffMs > 0L ->
+                screenOnMs.coerceAtLeast(0L).toDouble() to uncoveredOffMs.toDouble()
+            reservedOff > 0.0 -> 0.0 to 1.0
+            else -> 1.0 to 0.0
+        }
+        val weightSum = weights.first + weights.second
+        val on = if (remainder <= 0.0 || weightSum <= 0.0) 0.0 else remainder * (weights.first / weightSum)
+        // Compute OFF as the remainder, avoiding floating-point drift in ON + OFF.
+        val off = reservedOff + (remainder - on).coerceAtLeast(0.0)
+        return on.coerceAtLeast(0.0) to off.coerceAtLeast(0.0)
     }
 
     /**
@@ -469,6 +530,7 @@ object BatteryMathEngine {
             val i1 = prev.currentMicroAmps?.let { abs(it) / 1000.0 }
             val i2 = cur.currentMicroAmps?.let { abs(it) / 1000.0 }
             val stepMah = when {
+                cur.excludeMahFromAttribution || cur.gapBeforeMs > 0L -> null // Exact boundary delta owns this interval.
                 i1 != null && i2 != null -> 0.5 * (i1 + i2) * (dt / 3_600_000.0)
                 intervalEnergyJ != null -> {
                     val avgV = listOfNotNull(
@@ -552,29 +614,40 @@ object BatteryMathEngine {
     /**
      * Downsamples raw high-frequency battery samples into a compact permanent string profile
      * (max 120 points) so historical session charts stay fully functional after 24h raw cleanup.
-     * Format per point: relSec,pct,currentMa,powerW,voltageV,tempC,screenOn(1|0) separated by ';'
+     * Format per point: relSec,pct,currentMa,powerW,voltageV,tempC,screenOn(1|0),excludeMah(1|0).
+     * Legacy seven-column profiles remain readable.
      */
     fun compressSessionProfile(samples: List<RawBatterySampleEntity>, maxPoints: Int = 120): String {
         if (samples.isEmpty()) return ""
         val startMs = samples.first().timestamp
         val step = maxOf(1, samples.size / maxPoints)
-        val picked = mutableListOf<RawBatterySampleEntity>()
+        val pickedIndices = mutableListOf<Int>()
         var idx = 0
         while (idx < samples.size) {
-            picked.add(samples[idx])
+            pickedIndices.add(idx)
             idx += step
         }
-        if (picked.last().timestamp != samples.last().timestamp) {
-            picked.add(samples.last())
+        if (pickedIndices.last() != samples.lastIndex) {
+            pickedIndices.add(samples.lastIndex)
         }
-        return picked.joinToString(";") { s ->
+
+        var previousPickedIndex = -1
+        return pickedIndices.joinToString(";") { currentIndex ->
+            val s = samples[currentIndex]
+            // A downsampled interval is excluded if ANY original interval within it was owned
+            // by an exact screen-off boundary pair. This prevents compression from losing the
+            // exclusion marker when an intermediate raw sample is not selected.
+            val intervalStart = (previousPickedIndex + 1).coerceAtLeast(0)
+            val excludeMah = (intervalStart..currentIndex).any { samples[it].excludeMahFromAttribution }
+            previousPickedIndex = currentIndex
             val relSec = ((s.timestamp - startMs) / 1000L).coerceAtLeast(0L)
             val ma = (s.currentMicroAmps ?: 0L) / 1000.0
             val pw = s.powerWatts ?: 0.0
             val vv = (s.voltageMv ?: 0) / 1000.0
             val tc = (s.tempTenthsC ?: 0) / 10.0
             val scr = if (s.isScreenOn) 1 else 0
-            "$relSec,${s.levelPct},${"%.1f".format(ma)},${"%.2f".format(pw)},${"%.3f".format(vv)},${"%.1f".format(tc)},$scr"
+            val excluded = if (excludeMah) 1 else 0
+            "$relSec,${s.levelPct},${"%.1f".format(ma)},${"%.2f".format(pw)},${"%.3f".format(vv)},${"%.1f".format(tc)},$scr,$excluded"
         }
     }
 
@@ -591,7 +664,8 @@ object BatteryMathEngine {
                     powerW = p[3].toDouble(),
                     voltageV = p[4].toDouble(),
                     tempC = p[5].toDouble(),
-                    screenOn = p[6] == "1"
+                    screenOn = p[6] == "1",
+                    excludeMahFromAttribution = p.getOrNull(7) == "1"
                 )
             } catch (_: Exception) {
                 null

@@ -1056,7 +1056,8 @@ class BackupAndExportManager(
                     powerSource = c.str("powerSource"),
                     isScreenOn = c.bool("isScreenOn"),
                     foregroundPackage = c.strOrNull("foregroundPackage"),
-                    gapBeforeMs = c.lng("gapBeforeMs")
+                    gapBeforeMs = c.lng("gapBeforeMs"),
+                    excludeMahFromAttribution = c.bool("excludeMahFromAttribution")
                 )
             } else emptyList()
 
@@ -1171,6 +1172,10 @@ class BackupAndExportManager(
                     screenOffMs = c.lng("screenOffMs"),
                     screenOnMah = c.dblOrNull("screenOnMah"),
                     screenOffMah = c.dblOrNull("screenOffMah"),
+                    screenOffBoundaryMah = c.dblOrNull("screenOffBoundaryMah") ?: 0.0,
+                    screenOffBoundaryDurationMs = c.lngOrNull("screenOffBoundaryDurationMs")
+                        ?: if (c.bool("screenOffBoundaryCaptured")) c.lng("screenOffMs") else 0L,
+                    screenOffBoundaryCaptured = c.bool("screenOffBoundaryCaptured"),
                     screenOnEnergyJ = c.dblOrNull("screenOnEnergyJ"),
                     screenOffEnergyJ = c.dblOrNull("screenOffEnergyJ"),
                     powerSource = c.str("powerSource"),

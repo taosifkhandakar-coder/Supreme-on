@@ -551,8 +551,8 @@ object IncrementalBatteryReducer {
             isScreenOn = cur.isScreenOn,
             hasEnergy = hasEnergy,
             energyJ = eJ,
-            hasMah = stepMah != null,
-            mah = stepMah ?: 0.0
+            hasMah = stepMah != null && cur.gapBeforeMs <= 0L && !cur.excludeMahFromAttribution,
+            mah = if (cur.gapBeforeMs <= 0L && !cur.excludeMahFromAttribution) stepMah ?: 0.0 else 0.0
         )
     }
 

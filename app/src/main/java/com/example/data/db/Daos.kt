@@ -946,6 +946,13 @@ interface BatteryDao {
     @Query("SELECT * FROM raw_battery_samples WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     suspend fun getSamplesForSession(sessionId: Long): List<RawBatterySampleEntity>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM raw_battery_samples WHERE sessionId = :sessionId AND timestamp > :startTimeMs AND timestamp < :endTimeMs AND isScreenOn = 0)")
+    suspend fun hasScreenOffSamplesForSessionBetween(sessionId: Long, startTimeMs: Long, endTimeMs: Long): Boolean
+
+    /** Marks OFF sample intervals as mAh-excluded when the exact boundary pair owns their entire span. */
+    @Query("UPDATE raw_battery_samples SET excludeMahFromAttribution = 1 WHERE sessionId = :sessionId AND timestamp > :startTimeMs AND timestamp <= :endTimeMs AND isScreenOn = 0")
+    suspend fun markScreenOffBoundaryIntervalsMahExcluded(sessionId: Long, startTimeMs: Long, endTimeMs: Long): Int
+
     @Query("SELECT * FROM raw_battery_samples WHERE sessionId = :sessionId ORDER BY timestamp ASC LIMIT :limit OFFSET :offset")
     suspend fun getSamplesForSessionPaged(sessionId: Long, limit: Int, offset: Int): List<RawBatterySampleEntity>
 

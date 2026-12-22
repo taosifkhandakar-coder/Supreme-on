@@ -1,5 +1,6 @@
 package com.example.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -152,7 +153,9 @@ data class RawBatterySampleEntity(
     val powerSource: String,
     val isScreenOn: Boolean,
     val foregroundPackage: String?,
-    val gapBeforeMs: Long = 0L
+    val gapBeforeMs: Long = 0L,
+    /** This sample's incoming interval is represented by an exact screen-off charge-counter boundary delta. */
+    @ColumnInfo(defaultValue = "0") val excludeMahFromAttribution: Boolean = false
 )
 
 @Entity(
@@ -296,6 +299,15 @@ data class BatterySessionEntity(
     val screenOffMs: Long,
     val screenOnMah: Double?,
     val screenOffMah: Double?,
+    /** Exact screen-off charge-counter delta reserved at the OFF/ON boundary; never re-integrated from samples. */
+    @ColumnInfo(defaultValue = "0.0")
+    val screenOffBoundaryMah: Double = 0.0,
+    /** Screen-OFF duration represented by the reserved boundary mAh amount. */
+    @ColumnInfo(defaultValue = "0")
+    val screenOffBoundaryDurationMs: Long = 0L,
+    /** True even when a valid boundary pair measured exactly 0 mAh. */
+    @ColumnInfo(defaultValue = "0")
+    val screenOffBoundaryCaptured: Boolean = false,
     val screenOnEnergyJ: Double?,
     val screenOffEnergyJ: Double?,
     val powerSource: String,

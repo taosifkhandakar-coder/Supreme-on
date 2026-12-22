@@ -1493,22 +1493,25 @@ class SupremeMonitoringService : Service() {
     private suspend fun handleScreenOffLocked(now: Long, triggerAsyncPostSync: Boolean = true) {
         if (!isScreenOn) return
         // Flush the trailing screen-on battery interval into the focused app BEFORE closing it
-        if (currentSettings.batteryMonitoringEnabled &&
+        val finalOnBoundaryReading = if (
+            currentSettings.batteryMonitoringEnabled &&
             activeSession != null &&
             lastSampleTimestampMs > 0L &&
-            now > lastSampleTimestampMs &&
-            (now - lastSampleTimestampMs) >= 250L
+            now > lastSampleTimestampMs
         ) {
             collectBatterySampleLocked(
                 now = now,
                 forceEvent = false,
                 broadcastDirectionHint = null,
                 syncScreenStateFromPm = false,
-                persistRawSample = (now - lastSampleTimestampMs) >= 500L
+                // Keep a persisted sample exactly at the screen-off boundary, even for short
+                // trailing intervals, so the next wake sample has an unambiguous OFF gap.
+                persistRawSample = true
             )
-        }
-        // Capture final screen-on battery reading before stopping
-        val reading = readHardwareBattery(now)
+        } else null
+        // Reuse the exact reading persisted as the last ON sample, so the boundary charge value
+        // is identical to the sample that closes the screen-ON interval.
+        val reading = finalOnBoundaryReading ?: readHardwareBattery(now)
 
         // 1. Close active app interval
         closeActiveForegroundIntervalLocked(now)
@@ -1621,17 +1624,188 @@ class SupremeMonitoringService : Service() {
             )
         }
 
-        // Add only the remaining unaccounted screen-off time for the active session (avoids double counting with samples)
+        // Reserve the exact OFF-boundary charge delta whenever its two charge readings are valid.
+        // Sample intervals inside that same OFF span are excluded from mAh attribution below.
+        var wakeSampleTimestampMs = now
         activeSession?.let { sess ->
-            val sessOffStart = maxOf(screenStateStartMs, lastScreenOffAccountedMs, sess.startTime)
-            val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
-            val updated = sess.copy(
-                screenOffMs = sess.screenOffMs + remainingOffForSession,
-                screenOffMah = addNullable(sess.screenOffMah, boundaryDelta.dischargeMah),
-                screenOffEnergyJ = addNullable(sess.screenOffEnergyJ, estOffEnergyJ)
+            val batteryDao = appContainer.database.batteryDao()
+            val wakeDirection = SessionContinuityEngine.resolveChargingDirection(
+                batteryStatus = reading.statusInt,
+                powerSource = reading.powerSource,
+                currentMicroAmps = reading.currentMicroAmps,
+                currentSessionType = sess.sessionType,
+                broadcastDirectionHint = lastBroadcastDirection
             )
-            activeSession = updated
-            appContainer.database.batteryDao().updateSession(updated)
+            if (wakeDirection == sess.sessionType) {
+                val coverageStartMs = maxOf(screenStateStartMs, segmentStartMs, sess.startTime)
+                // This check now controls only the energy estimate: mAh always belongs to the
+                // exact pre-OFF/post-ON boundary pair whenever that pair is valid.
+                val hasScreenOffSamples = currentSettings.batteryMonitoringEnabled &&
+                    batteryDao.hasScreenOffSamplesForSessionBetween(sess.id, coverageStartMs, now)
+                val wakeChargeMah = reading.chargeCounterUah?.div(1000.0)
+                val candidateBoundaryOffMah = when {
+                    sess.sessionType != SessionTypes.DISCHARGING -> null
+                    !screenOffHadCharging && sess.startTime <= screenStateStartMs -> boundaryDelta.dischargeMah
+                    segmentStartMs >= screenStateStartMs &&
+                        segmentStartChargeMah != null && wakeChargeMah != null &&
+                        segmentStartChargeMah!! >= wakeChargeMah ->
+                        (segmentStartChargeMah!! - wakeChargeMah).coerceAtLeast(0.0)
+                    else -> null
+                }?.takeIf { it.isFinite() && it >= 0.0 }
+
+                val boundaryApplied = candidateBoundaryOffMah != null
+                val boundaryOffMah = candidateBoundaryOffMah ?: 0.0
+                val sessOffStart = maxOf(screenStateStartMs, lastScreenOffAccountedMs, sess.startTime)
+                val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
+                val nextBoundaryMah = (sess.screenOffBoundaryMah + boundaryOffMah).coerceAtLeast(0.0)
+                val nextBoundaryCaptured = sess.screenOffBoundaryCaptured || boundaryApplied
+                val fallbackTotalMah = addNullable(sess.deltaMah, if (boundaryApplied) boundaryOffMah else null)
+                val wakeTotalMah = SessionContinuityEngine.computeSegmentIsolatedDeltaMah(
+                    baseDeltaMah = segmentBaseDeltaMah,
+                    segmentStartChargeMah = segmentStartChargeMah,
+                    currentChargeMah = wakeChargeMah,
+                    isCharging = sess.sessionType == SessionTypes.CHARGING,
+                    fallbackAccumulatedMah = fallbackTotalMah
+                )
+
+                var updated = sess.copy(
+                    screenOffMs = sess.screenOffMs + remainingOffForSession,
+                    screenOffMah = addNullable(sess.screenOffMah, if (boundaryApplied) boundaryOffMah else null),
+                    screenOffBoundaryMah = nextBoundaryMah,
+                    screenOffBoundaryCaptured = nextBoundaryCaptured,
+                    screenOffBoundaryDurationMs = sess.screenOffBoundaryDurationMs +
+                        if (boundaryApplied) (now - coverageStartMs).coerceAtLeast(0L) else 0L,
+                    deltaMah = wakeTotalMah,
+                    finalChargeMah = wakeChargeMah ?: sess.finalChargeMah,
+                    finalPct = reading.levelPct.coerceAtLeast(0)
+                )
+                if (boundaryApplied) {
+                    val boundaryEnergyJ = if (reading.voltageMv != null && reading.voltageMv > 0) {
+                        boundaryOffMah * (reading.voltageMv / 1000.0) * 3.6
+                    } else null
+                    // If OFF samples exist, their measured energy intervals are already being
+                    // accumulated. Do not also add a whole-interval boundary energy estimate on
+                    // top of those samples. The exact boundary mAh remains authoritative either way.
+                    if (boundaryEnergyJ != null && !hasScreenOffSamples) {
+                        updated = updated.copy(
+                            screenOffEnergyJ = addNullable(updated.screenOffEnergyJ, boundaryEnergyJ),
+                            totalEnergyJ = addNullable(updated.totalEnergyJ, boundaryEnergyJ)
+                        )
+                    }
+                }
+
+                if (currentSettings.batteryMonitoringEnabled) {
+                    val baseCheckpoint = activeSessionCheckpoint?.takeIf {
+                        it.sessionId == sess.id && it.isCharging == (sess.sessionType == SessionTypes.CHARGING)
+                    } ?: loadOrRebuildCheckpointLocked(sess, batteryDao, now)
+                    wakeSampleTimestampMs = if (baseCheckpoint.hasPrevSample) {
+                        maxOf(now, baseCheckpoint.prevTimestamp + 1L)
+                    } else now
+                    val wakeSample = RawBatterySampleEntity(
+                        sessionId = sess.id,
+                        timestamp = wakeSampleTimestampMs,
+                        levelPct = reading.levelPct.coerceAtLeast(0),
+                        chargeCounterUah = reading.chargeCounterUah,
+                        currentMicroAmps = reading.currentMicroAmps,
+                        voltageMv = reading.voltageMv,
+                        powerWatts = reading.powerWatts,
+                        tempTenthsC = reading.tempTenthsC,
+                        isCharging = sess.sessionType == SessionTypes.CHARGING,
+                        powerSource = reading.powerSource,
+                        // The interval ending at this wake sample belongs to screen-OFF. The next
+                        // ordinary sample is screen-ON and therefore starts the ON attribution.
+                        isScreenOn = false,
+                        foregroundPackage = null,
+                        // Skip current-based mAh only when the exact boundary charge delta replaces
+                        // this interval. Energy/power integration remains available to the reducer.
+                        gapBeforeMs = if (boundaryApplied) maxOf(offDurationMs, 1L) else 0L,
+                        excludeMahFromAttribution = boundaryApplied
+                    )
+                    var persistedWakeSample: RawBatterySampleEntity? = null
+                    var nextCheckpoint: BatterySessionCheckpointEntity? = null
+                    appContainer.database.withTransaction {
+                        val insertedId = batteryDao.insertSample(wakeSample)
+                        persistedWakeSample = wakeSample.copy(id = insertedId)
+                        if (boundaryApplied) {
+                            // The exact charge-counter delta owns the whole OFF span, not only
+                            // the final sample interval. Retroactively exclude every OFF sample
+                            // interval in this span, then rebuild so live totals match full scan.
+                            batteryDao.markScreenOffBoundaryIntervalsMahExcluded(
+                                sessionId = sess.id,
+                                startTimeMs = coverageStartMs,
+                                endTimeMs = wakeSampleTimestampMs
+                            )
+                            nextCheckpoint = IncrementalBatteryReducer.rebuildFromSamples(
+                                sessionId = sess.id,
+                                samples = batteryDao.getSamplesForSession(sess.id),
+                                isCharging = sess.sessionType == SessionTypes.CHARGING,
+                                nowMs = wakeSampleTimestampMs
+                            )
+                        } else {
+                            nextCheckpoint = when (val step = IncrementalBatteryReducer.advance(
+                                baseCheckpoint,
+                                persistedWakeSample!!,
+                                nowMs = wakeSampleTimestampMs
+                            )) {
+                                is IncrementalBatteryReducer.StepResult.Updated -> step.checkpoint
+                                is IncrementalBatteryReducer.StepResult.IgnoredDuplicate -> step.checkpoint
+                                is IncrementalBatteryReducer.StepResult.NeedsRebuild -> {
+                                    IncrementalBatteryReducer.rebuildFromSamples(
+                                        sessionId = sess.id,
+                                        samples = batteryDao.getSamplesForSession(sess.id),
+                                        isCharging = sess.sessionType == SessionTypes.CHARGING,
+                                        nowMs = wakeSampleTimestampMs
+                                    )
+                                }
+                            }
+                        }
+                        if (boundaryApplied && nextCheckpoint != null) {
+                            // Rebuild-derived weights exclude every sample interval now owned by
+                            // the boundary pair. Recalculate the two buckets from that clean view
+                            // instead of retaining screenOffMah values accumulated before wake;
+                            // those values may already contain the same OFF sample intervals.
+                            val cleanBreakdown = IncrementalBatteryReducer.toBreakdown(nextCheckpoint!!)
+                            val (cleanScreenOnMah, cleanScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
+                                totalMah = wakeTotalMah,
+                                sampleScreenOnMah = cleanBreakdown.screenOnMah,
+                                sampleScreenOffMah = cleanBreakdown.screenOffMah,
+                                storedScreenOnMah = null,
+                                storedScreenOffMah = null,
+                                screenOnMs = updated.screenOnMs,
+                                screenOffMs = updated.screenOffMs,
+                                screenOffBoundaryMah = nextBoundaryMah,
+                                screenOffBoundaryCaptured = nextBoundaryCaptured,
+                                screenOffBoundaryDurationMs = updated.screenOffBoundaryDurationMs
+                            )
+                            updated = updated.copy(
+                                screenOnMah = cleanScreenOnMah,
+                                screenOffMah = cleanScreenOffMah
+                            )
+                        }
+                        if (boundaryApplied && hasScreenOffSamples && nextCheckpoint != null) {
+                            // Existing OFF samples already own the measured energy for their
+                            // intervals. Add only the newly closed tail (last OFF sample → wake)
+                            // from the rebuilt checkpoint, not another whole-interval estimate.
+                            val wakeTailEnergyJ = (nextCheckpoint!!.activeEnergyJ - baseCheckpoint.activeEnergyJ)
+                                .coerceAtLeast(0.0)
+                            if (wakeTailEnergyJ > 0.0 && wakeTailEnergyJ.isFinite()) {
+                                updated = updated.copy(
+                                    totalEnergyJ = addNullable(updated.totalEnergyJ, wakeTailEnergyJ),
+                                    screenOffEnergyJ = addNullable(updated.screenOffEnergyJ, wakeTailEnergyJ)
+                                )
+                            }
+                        }
+                        updated = updated.copy(sampleCount = updated.sampleCount + 1)
+                        batteryDao.updateSession(updated)
+                        nextCheckpoint?.let { batteryDao.upsertCheckpoint(it) }
+                    }
+                    activeSessionCheckpoint = nextCheckpoint
+                    persistedWakeSample?.let { recordTailSample(it) }
+                } else {
+                    batteryDao.updateSession(updated)
+                }
+                activeSession = updated
+            }
         }
 
         isScreenOn = true
@@ -1643,7 +1817,7 @@ class SupremeMonitoringService : Service() {
         screenOffStartChargeUah = null
         screenOffStartLevelPct = null
         screenOffHadCharging = false
-        lastSampleTimestampMs = now
+        lastSampleTimestampMs = wakeSampleTimestampMs
         lastSampleChargeUah = reading.chargeCounterUah
         lastSamplePowerW = reading.powerWatts
         lastSampleCurrentMicroAmps = reading.currentMicroAmps
@@ -1955,7 +2129,7 @@ class SupremeMonitoringService : Service() {
         now: Long,
         forceEvent: Boolean,
         broadcastDirectionHint: String? = null
-    ) = stateMutex.withLock {
+    ): Unit = stateMutex.withLock {
         collectBatterySampleLocked(
             now = now,
             forceEvent = forceEvent,
@@ -1963,6 +2137,7 @@ class SupremeMonitoringService : Service() {
             syncScreenStateFromPm = true,
             persistRawSample = true
         )
+        Unit
     }
 
     private suspend fun collectBatterySampleLocked(
@@ -1971,8 +2146,8 @@ class SupremeMonitoringService : Service() {
         broadcastDirectionHint: String? = null,
         syncScreenStateFromPm: Boolean = true,
         persistRawSample: Boolean = true
-    ) {
-        if (isBackupQuiescing) return
+    ): HardwareBatteryReading? {
+        if (isBackupQuiescing) return null
         // Guarantee startup continuity recovery has ALWAYS run before any sample (e.g. early ACTION_TRIGGER_SYNC)
         if (!startupRecovered) {
             recoverInterruptedSessionsLocked(now)
@@ -2458,6 +2633,7 @@ class SupremeMonitoringService : Service() {
                 "Battery temperature exceeded your ${currentSettings.alertHighBatteryTempC.toInt()}°C threshold."
             )
         }
+        return r
     }
 
     private suspend fun finalizeBatterySessionLocked(
@@ -2506,26 +2682,26 @@ class SupremeMonitoringService : Service() {
             ?: powerBreakdown.activeCurrentMa
             ?: session.avgCurrentMa
         val finalScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ ?: session.screenOnEnergyJ
-        val finalScreenOffEnergyJ = powerBreakdown.screenOffEnergyJ ?: session.screenOffEnergyJ
+        val finalScreenOffEnergyJ = when {
+            powerBreakdown.screenOffEnergyJ != null && session.screenOffEnergyJ != null ->
+                maxOf(powerBreakdown.screenOffEnergyJ, session.screenOffEnergyJ!!)
+            else -> powerBreakdown.screenOffEnergyJ ?: session.screenOffEnergyJ
+        }
         val totalSessMah = session.deltaMah
         val pbOn = powerBreakdown.screenOnMah
         val pbOff = powerBreakdown.screenOffMah
-        val finalScreenOnMah = if (pbOn != null) {
-            if (totalSessMah != null) {
-                if (totalSessMah <= 0.0) 0.0 else {
-                    val pbSum = pbOn + (pbOff ?: 0.0)
-                    if (pbSum > 0.0) totalSessMah * (pbOn / pbSum) else 0.0
-                }
-            } else pbOn
-        } else session.screenOnMah
-        val finalScreenOffMah = if (pbOff != null) {
-            if (totalSessMah != null) {
-                if (totalSessMah <= 0.0) 0.0 else {
-                    val pbSum = (pbOn ?: 0.0) + pbOff
-                    if (pbSum > 0.0) totalSessMah * (pbOff / pbSum) else 0.0
-                }
-            } else pbOff
-        } else session.screenOffMah
+        val (finalScreenOnMah, finalScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
+            totalMah = totalSessMah,
+            sampleScreenOnMah = pbOn,
+            sampleScreenOffMah = pbOff,
+            storedScreenOnMah = session.screenOnMah,
+            storedScreenOffMah = session.screenOffMah,
+            screenOnMs = finalScreenOnMs,
+            screenOffMs = finalScreenOffMs,
+            screenOffBoundaryMah = session.screenOffBoundaryMah,
+            screenOffBoundaryCaptured = session.screenOffBoundaryCaptured,
+            screenOffBoundaryDurationMs = session.screenOffBoundaryDurationMs
+        )
 
         val fallbackScreenOffAvgW = BatteryMathEngine.computeAveragePowerWatts(finalScreenOffEnergyJ, finalScreenOffMs)
 
@@ -3531,26 +3707,25 @@ class SupremeMonitoringService : Service() {
         }
         val newScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ
             ?: if (isScreenOn) addNullable(session.screenOnEnergyJ, stepEnergyJ) else session.screenOnEnergyJ
-        val newScreenOffEnergyJ = powerBreakdown.screenOffEnergyJ
-            ?: if (!isScreenOn) addNullable(session.screenOffEnergyJ, stepEnergyJ) else session.screenOffEnergyJ
-        val rawStepOnMah = if (isScreenOn) addNullable(session.screenOnMah, stepMah) else session.screenOnMah
-        val rawStepOffMah = if (!isScreenOn) addNullable(session.screenOffMah, stepMah) else session.screenOffMah
-        val newScreenOnMah = powerBreakdown.screenOnMah?.let { pbOn ->
-            if (deltaMahIsolated != null) {
-                if (deltaMahIsolated <= 0.0) 0.0 else {
-                    val pbSum = pbOn + (powerBreakdown.screenOffMah ?: 0.0)
-                    if (pbSum > 0.0) deltaMahIsolated * (pbOn / pbSum) else 0.0
-                }
-            } else pbOn
-        } ?: rawStepOnMah
-        val newScreenOffMah = powerBreakdown.screenOffMah?.let { pbOff ->
-            if (deltaMahIsolated != null) {
-                if (deltaMahIsolated <= 0.0) 0.0 else {
-                    val pbSum = (powerBreakdown.screenOnMah ?: 0.0) + pbOff
-                    if (pbSum > 0.0) deltaMahIsolated * (pbOff / pbSum) else 0.0
-                }
-            } else pbOff
-        } ?: rawStepOffMah
+        val newScreenOffEnergyJ = when {
+            powerBreakdown.screenOffEnergyJ != null && session.screenOffEnergyJ != null ->
+                maxOf(powerBreakdown.screenOffEnergyJ, session.screenOffEnergyJ!!)
+            powerBreakdown.screenOffEnergyJ != null -> powerBreakdown.screenOffEnergyJ
+            !isScreenOn -> addNullable(session.screenOffEnergyJ, stepEnergyJ)
+            else -> session.screenOffEnergyJ
+        }
+        val (newScreenOnMah, newScreenOffMah) = BatteryMathEngine.resolveScreenOnOffMah(
+            totalMah = deltaMahIsolated,
+            sampleScreenOnMah = powerBreakdown.screenOnMah,
+            sampleScreenOffMah = powerBreakdown.screenOffMah,
+            storedScreenOnMah = session.screenOnMah,
+            storedScreenOffMah = session.screenOffMah,
+            screenOnMs = newScreenOnMs,
+            screenOffMs = newScreenOffMs,
+            screenOffBoundaryMah = session.screenOffBoundaryMah,
+            screenOffBoundaryCaptured = session.screenOffBoundaryCaptured,
+            screenOffBoundaryDurationMs = session.screenOffBoundaryDurationMs
+        )
 
         val newSampleCount = if (incrementSampleCount) session.sampleCount + 1 else session.sampleCount
         val runningAvgPowerW = powerBreakdown.overallAvgW
