@@ -516,6 +516,9 @@ class PipelineSyncAndIntegrityTest {
         assertEquals(9_876L, mergedAuth.deviceRowsToUpsert.single().wifiRxBytes)
         assertEquals(25.0, mergedAuth.deviceRowsToUpsert.single().wholeDeviceDischargeMah!!, 0.0001)
 
+        // Empty authoritative output: this scan has no fresh rows and must not erase sidecar-only H rows.
+        val emptyFresh = RecoveryComputationOutput(emptyList(), emptyList(), emptySet(), emptySet(), 0L, 0L)
+
         // Network-only H rows have zero foreground/screen time, but must survive later screen-only scans.
         val networkOnlyApp = RecoveredHourlyAppScreenEntity(
             id = 77L, packageName = "com.network.only", hourStartEpoch = h10,
@@ -542,7 +545,6 @@ class PipelineSyncAndIntegrityTest {
         assertTrue(h10 !in mergedNetworkOnly.deviceHoursToDelete)
 
         // Expired hour NOT in authoritativeFreshHours preserves existing history when fresh is empty
-        val emptyFresh = RecoveryComputationOutput(emptyList(), emptyList(), emptySet(), emptySet(), 0L, 0L)
         val mergedExpired = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
             fresh = emptyFresh,
             existingApps = listOf(staleApp),
