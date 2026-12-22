@@ -32,15 +32,16 @@ jobs:
           cache: gradle
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # Command-line tools are installed by the action. Do not request the
+          # discontinued standalone SDK `tools` package.
+          packages: ''
+          accept-android-sdk-licenses: true
 
       - name: Install required Android SDK packages
         run: |
-          # Keep sdkmanager's exit status while avoiding a SIGPIPE from `yes` after licenses finish.
-          set +o pipefail
-          yes | sdkmanager --licenses
-          set -o pipefail
-          # API 36.1 is a minor API level delivered by the Android 36 platform package.
+          # API 36.1 is delivered by the Android 36 platform package.
           sdkmanager --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
