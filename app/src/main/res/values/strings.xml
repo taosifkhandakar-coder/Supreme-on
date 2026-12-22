@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">Supreme ON</string>
+    <string name="accessibility_service_label">Supreme ON Foreground Tracker</string>
+    <string name="accessibility_service_description">Detects only the currently focused foreground application package name for accurate screen-on time and battery attribution. Never reads screen contents, text, passwords, or messages. Completely pauses when the screen turns off.</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_usage">Usage</string>
+    <string name="nav_battery">Battery</string>
+    <string name="nav_network">Network</string>
+    <string name="nav_devices">Devices</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Actions & Common -->
+    <string name="action_refresh">Refresh visible data</string>
+    <string name="action_view_all">View All</string>
+    <string name="action_back">Back</string>
+    <string name="action_export_usb_csv">Export USB and Charging History as CSV</string>
+    <string name="action_export_daily_csv">Export Daily Summary as CSV</string>
+    <string name="label_unavailable">Unavailable</string>
+    <string name="label_measured">Measured</string>
+    <string name="label_estimated">Estimated</string>
+    <string name="label_recovered">Recovered</string>
+    <string name="label_partial">Partial</string>
+
+    <!-- Notification Channels -->
+    <string name="notif_channel_monitor_name">Device Telemetry Service</string>
+    <string name="notif_channel_monitor_desc">Ongoing local monitoring for screen time, battery power, network, and USB devices.</string>
+    <string name="notif_channel_alerts_name">Supreme ON Alerts</string>
+    <string name="notif_channel_alerts_desc">Optional alerts for battery temperature, discharge rate, screen time, and data thresholds.</string>
+
+    <!-- True Battery Use -->
+    <string name="true_battery_title">True Battery Use</string>
+    <string name="true_battery_subtitle">Independent foreground &amp; background hardware energy attribution</string>
+    <string name="true_battery_authorize">Authorize Hardware Stats</string>
+    <string name="true_battery_shizuku_request">Request Shizuku Permission</string>
+    <string name="true_battery_copy_adb">Copy ADB Command</string>
+</resources>

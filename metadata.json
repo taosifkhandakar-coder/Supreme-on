@@ -1,6 +1,6 @@
 {
   "name": "Supreme ON",
-  "description": "Device intelligence, screen-time analytics, battery health estimation, network traffic, and USB peripheral monitoring platform.",
+  "description": "Offline Android device intelligence platform for screen-on time, foreground app attribution, live battery power & health estimation, Wi-Fi/mobile network analytics, USB peripheral tracking, and customizable floating overlays.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
