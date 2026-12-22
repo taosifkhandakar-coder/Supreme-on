@@ -729,7 +729,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                     try {
                         stats = nsm.queryDetailsForUid(networkType, null, clampedStart, endMs, uid)
                         val bucket = NetworkStats.Bucket()
-                        while (stats.hasNextBucket()) {
+                        while (stats?.hasNextBucket() == true) {
                             stats.getNextBucket(bucket)
                             if (bucket.rxBytes == 0L && bucket.txBytes == 0L) continue
                             val repTs = bucket.startTimeStamp.coerceIn(clampedStart, endMs)
@@ -843,7 +843,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                     try {
                         stats = nsm.queryDetails(networkType, null, startMs, endMs)
                         val bucket = NetworkStats.Bucket()
-                        while (stats.hasNextBucket()) {
+                        while (stats?.hasNextBucket() == true) {
                             stats.getNextBucket(bucket)
                             if (bucket.uid == NetworkStats.Bucket.UID_ALL) continue
                             val rx = bucket.rxBytes
@@ -899,7 +899,7 @@ class NetworkAndUsageStatsReader(private val context: Context) {
                                 stats = nsm.querySummary(networkType, null, hourStart, hourEnd)
                                 if (stats != null) uidCoverage.add(hourStart)
                                 val bucket = NetworkStats.Bucket()
-                                while (stats.hasNextBucket()) {
+                                while (stats?.hasNextBucket() == true) {
                                     stats.getNextBucket(bucket)
                                     if (bucket.uid == NetworkStats.Bucket.UID_ALL) continue
                                     val (rx, tx) = clipBucketBytes(

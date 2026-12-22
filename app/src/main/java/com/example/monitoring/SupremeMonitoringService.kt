@@ -1367,7 +1367,7 @@ class SupremeMonitoringService : Service() {
 
         appContainer.telemetryBus.updateTodayCounters(
             TodayWholeDeviceCounters(
-                localDate = localDate,
+                localDate = todayStr,
                 screenOnMs = screenOnTotal,
                 screenOnMah = if (totalAppMah > 0.0) totalAppMah else null,
                 screenOnEnergyJ = maxOf(todayScreenOnEnergyJ, totalAppEnergyJ),
@@ -3255,13 +3255,13 @@ class SupremeMonitoringService : Service() {
 
         val previousWifiSource = existing?.wifiNetworkTotalsSource ?: existing?.networkTotalsSource
         val previousMobileSource = existing?.mobileNetworkTotalsSource ?: existing?.networkTotalsSource
-        val (nextWifiRx, nextWifiSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
+        val (nextWifiRx, nextWifiRxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
             netTotals.wifiRxBytes, netTotals.wifiDeviceSummaryAvailable, existing?.wifiRxBytes, previousWifiSource
         )
         val (nextWifiTx, nextWifiTxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
             netTotals.wifiTxBytes, netTotals.wifiDeviceSummaryAvailable, existing?.wifiTxBytes, previousWifiSource
         )
-        val nextWifiSource = NetworkTotalsSource.combineDirectionSources(nextWifiSource, nextWifiTxSource)
+        val nextWifiSource = NetworkTotalsSource.combineDirectionSources(nextWifiRxSource, nextWifiTxSource)
         val (nextMobileRx, nextMobileRxSource) = NetworkTotalsSource.resolveDailyTransportSnapshot(
             netTotals.mobileRxBytes, netTotals.mobileDeviceSummaryAvailable, existing?.mobileRxBytes, previousMobileSource
         )

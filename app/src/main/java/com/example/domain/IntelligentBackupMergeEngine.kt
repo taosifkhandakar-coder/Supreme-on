@@ -2625,11 +2625,7 @@ object IntelligentBackupMergeEngine {
         wifiRxBytes = ex.wifiRxBytes ?: inc.wifiRxBytes,
         wifiTxBytes = ex.wifiTxBytes ?: inc.wifiTxBytes,
         mobileRxBytes = ex.mobileRxBytes ?: inc.mobileRxBytes,
-        mobileTxBytes = ex.mobileTxBytes ?: inc.mobileTxBytes,
-        networkTotalsSource = if (NetworkTotalsSource.isOsAuthoritative(ex.networkTotalsSource)) ex.networkTotalsSource else inc.networkTotalsSource,
-        networkTotalsUpdatedAtMs = ex.networkTotalsUpdatedAtMs ?: inc.networkTotalsUpdatedAtMs,
-        wifiNetworkTotalsSource = if (NetworkTotalsSource.isOsAuthoritative(ex.wifiNetworkTotalsSource)) ex.wifiNetworkTotalsSource else inc.wifiNetworkTotalsSource,
-        mobileNetworkTotalsSource = if (NetworkTotalsSource.isOsAuthoritative(ex.mobileNetworkTotalsSource)) ex.mobileNetworkTotalsSource else inc.mobileNetworkTotalsSource
+        mobileTxBytes = ex.mobileTxBytes ?: inc.mobileTxBytes
     )
 
     private fun mergeHourlyAppUnion(
