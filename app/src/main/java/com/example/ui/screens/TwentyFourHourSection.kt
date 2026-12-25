@@ -5,16 +5,21 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -66,8 +71,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,13 +82,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.domain.App24hContributionHourBucket
 import com.example.domain.App24hContributionOverlay
 import com.example.domain.MetricProfileHourBucket
@@ -776,127 +793,397 @@ private fun Profile24HourBarChart(
             Text(yLabel, style = MonoValueSmall.copy(fontSize = 10.sp), color = tc.textMuted)
         }
 
-        Box(modifier = Modifier.fillMaxWidth().height(156.dp)) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val barCount = 24
-                val gap = 3.5.dp.toPx()
-                val barW = (size.width - gap * (barCount - 1)) / barCount
-                val topPad = 8.dp.toPx()
-                val chartH = size.height - topPad - 2.dp.toPx()
+        val haptics = LocalHapticFeedback.current
+        var isDragging by remember { mutableStateOf(false) }
+        val yTickMaxLabel = when (metric) {
+            UsageMetricFilter.TIME, UsageMetricFilter.ALL -> "60m"
+            UsageMetricFilter.BATTERY_USED -> TimeAndFormatUtils.formatMah(scaleMaxHourlyValue)
+            UsageMetricFilter.NETWORK_USED -> TimeAndFormatUtils.formatBytes(scaleMaxHourlyValue.toLong())
+        }
+        val yTickMidLabel = when (metric) {
+            UsageMetricFilter.TIME, UsageMetricFilter.ALL -> "30m"
+            UsageMetricFilter.BATTERY_USED -> TimeAndFormatUtils.formatMah(scaleMaxHourlyValue / 2.0)
+            UsageMetricFilter.NETWORK_USED -> TimeAndFormatUtils.formatBytes((scaleMaxHourlyValue / 2.0).toLong())
+        }
 
-                listOf(0.25f, 0.50f, 0.75f, 1.0f).forEach { frac ->
-                    val y = topPad + chartH * (1f - frac)
-                    drawLine(
-                        color = tc.cardBorder.copy(alpha = if (frac == 0.5f || frac == 1.0f) 0.7f else 0.32f),
-                        start = Offset(0f, y),
-                        end = Offset(size.width, y),
-                        strokeWidth = 1.dp.toPx()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            accent.copy(alpha = 0.06f),
+                            tc.cardElevated.copy(alpha = 0.72f)
+                        )
+                    )
+                )
+                .border(
+                    width = 0.9.dp,
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            accent.copy(alpha = 0.30f),
+                            tc.cardBorder.copy(alpha = 0.50f)
+                        )
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                )
+                .padding(start = 6.dp, end = 10.dp, top = 12.dp, bottom = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(178.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                // Y-axis mini ticks column
+                Column(
+                    modifier = Modifier
+                        .width(46.dp)
+                        .fillMaxHeight()
+                        .padding(top = 18.dp, bottom = 2.dp, end = 4.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.End
+                ) {
+                    Text(
+                        text = yTickMaxLabel,
+                        style = MonoValueSmall.copy(fontSize = 8.5.sp),
+                        color = tc.textMuted,
+                        maxLines = 1,
+                        textAlign = TextAlign.End
+                    )
+                    Text(
+                        text = yTickMidLabel,
+                        style = MonoValueSmall.copy(fontSize = 8.5.sp),
+                        color = tc.textMuted.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        textAlign = TextAlign.End
+                    )
+                    Text(
+                        text = "0",
+                        style = MonoValueSmall.copy(fontSize = 8.5.sp),
+                        color = tc.textMuted.copy(alpha = 0.65f),
+                        maxLines = 1,
+                        textAlign = TextAlign.End
                     )
                 }
 
-                for (h in 0 until 24) {
-                    val bucket = hours.getOrNull(h)
-                    val appBucket = contributionHours?.getOrNull(h)
-                    val x = h * (barW + gap)
-                    val isPeak = bucket?.isPeak == true
-                    val isSel = selectedHour == h
-                    val corner = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx())
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .testTag("24h_profile_chart_area")
+                ) {
+                    val density = LocalDensity.current
+                    val boxW = with(density) { maxWidth.toPx() }
+                    val gapPx = with(density) { 3.dp.toPx() }
+                    val barWPx = ((boxW - gapPx * 23f) / 24f).coerceAtLeast(1f)
+                    val latestBoxW by rememberUpdatedState(boxW)
+                    val latestSelectedHour by rememberUpdatedState(selectedHour)
+                    val latestOnSelectHour by rememberUpdatedState(onSelectHour)
 
-                    if (hasAppOverlay && appBucket != null) {
-                        // Neutral background track for unused hourly capacity
-                        drawRoundRect(
-                            color = tc.cardBorder.copy(alpha = 0.22f),
-                            topLeft = Offset(x, topPad),
-                            size = Size(barW, chartH),
-                            cornerRadius = corner
-                        )
+                    fun resolveHourAtX(touchX: Float): Int =
+                        ((touchX / latestBoxW.coerceAtLeast(1f)) * 24f).toInt().coerceIn(0, 23)
 
-                        val hasDevActivity = appBucket.deviceAverageValue > 0.0
-                        val totalRatio = appBucket.totalBarFraction.coerceIn(0f, 1f)
-                        val appRatio = appBucket.appBarFraction.coerceIn(0f, totalRatio)
-                        if (hasDevActivity) {
-                            val totalH = maxOf(4.dp.toPx(), totalRatio * chartH)
-                            val devTopY = topPad + chartH - totalH
-                            val appH = if (appBucket.appAverageValue > 0.0) {
-                                maxOf(2.5.dp.toPx(), appRatio * chartH).coerceAtMost(totalH)
-                            } else 0f
-                            val otherH = (totalH - appH).coerceAtLeast(0f)
-
-                            if (otherH > 0f) {
-                                drawRoundRect(
-                                    color = otherBarColor,
-                                    topLeft = Offset(x, devTopY),
-                                    size = Size(barW, otherH),
-                                    cornerRadius = if (appH <= 0f) corner else CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    val h = resolveHourAtX(offset.x)
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    latestOnSelectHour(h)
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { offset ->
+                                        isDragging = true
+                                        val h = resolveHourAtX(offset.x)
+                                        if (h != latestSelectedHour) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnSelectHour(h)
+                                        }
+                                    },
+                                    onHorizontalDrag = { change, _ ->
+                                        change.consume()
+                                        val h = resolveHourAtX(change.position.x)
+                                        if (h != latestSelectedHour) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnSelectHour(h)
+                                        }
+                                    },
+                                    onDragEnd = { isDragging = false },
+                                    onDragCancel = { isDragging = false }
                                 )
                             }
-                            if (appH > 0f) {
-                                drawRoundRect(
-                                    color = appBarColor,
-                                    topLeft = Offset(x, topPad + chartH - appH),
-                                    size = Size(barW, appH),
-                                    cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
-                                )
-                            }
+                    ) {
+                        val barCount = 24
+                        val gap = 3.dp.toPx()
+                        val barW = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(1f)
+                        val topPad = 22.dp.toPx()
+                        val bottomPad = 3.dp.toPx()
+                        val chartH = (size.height - topPad - bottomPad).coerceAtLeast(1f)
+                        val baseY = topPad + chartH
+                        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+
+                        // Dashed horizontal reference gridlines
+                        listOf(0f, 0.25f, 0.50f, 0.75f, 1.0f).forEach { frac ->
+                            val y = baseY - chartH * frac
+                            drawLine(
+                                color = tc.cardBorder.copy(alpha = if (frac == 0f) 0.55f else if (frac == 0.5f || frac == 1.0f) 0.36f else 0.18f),
+                                start = Offset(0f, y),
+                                end = Offset(size.width, y),
+                                strokeWidth = 0.9.dp.toPx(),
+                                pathEffect = if (frac == 0f) null else dashEffect
+                            )
                         }
 
-                        if (isSel || isPeak) {
-                            val ringCol = if (isSel) selectedBarColor else tc.emerald
+                        // Soft column highlight behind the actively inspected hour
+                        if (selectedHour != null && selectedHour in 0..23) {
+                            val ax = selectedHour * (barW + gap)
                             drawRoundRect(
-                                color = ringCol,
-                                topLeft = Offset(x, topPad),
-                                size = Size(barW, chartH),
-                                cornerRadius = corner,
-                                style = Stroke(width = if (isSel) 1.5.dp.toPx() else 1.dp.toPx())
-                            )
-                            drawCircle(
-                                color = ringCol,
-                                radius = 2.2.dp.toPx(),
-                                center = Offset(x + barW / 2f, topPad - 4.dp.toPx())
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        selectedBarColor.copy(alpha = if (isDragging) 0.20f else 0.11f),
+                                        selectedBarColor.copy(alpha = 0.02f)
+                                    ),
+                                    startY = topPad,
+                                    endY = baseY
+                                ),
+                                topLeft = Offset(ax - gap * 0.45f, topPad),
+                                size = Size(barW + gap * 0.9f, chartH),
+                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                             )
                         }
-                    } else {
-                        val ratio = bucket?.barFraction ?: 0f
-                        val hasActivity = (bucket?.averageValue ?: 0.0) > 0.0
-                        val barH = if (hasActivity) maxOf(4.dp.toPx(), ratio * chartH) else 2.dp.toPx()
-                        val y = topPad + chartH - barH
 
-                        val color = when {
-                            isSel -> selectedBarColor
-                            isPeak -> tc.emerald
-                            hasActivity -> accent.copy(alpha = 0.45f + 0.55f * ratio)
-                            else -> tc.cardBorder.copy(alpha = 0.45f)
+                        for (h in 0 until 24) {
+                            val bucket = hours.getOrNull(h)
+                            val appBucket = contributionHours?.getOrNull(h)
+                            val x = h * (barW + gap)
+                            val cx = x + barW / 2f
+                            val isPeak = bucket?.isPeak == true
+                            val isSel = selectedHour == h
+                            val dimFactor = if (selectedHour != null && !isSel && !isPeak) 0.52f else 1f
+                            val corner = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx())
+
+                            if (hasAppOverlay && appBucket != null) {
+                                drawRoundRect(
+                                    color = tc.cardBorder.copy(alpha = 0.14f),
+                                    topLeft = Offset(x, topPad),
+                                    size = Size(barW, chartH),
+                                    cornerRadius = corner
+                                )
+
+                                val hasDevActivity = appBucket.deviceAverageValue > 0.0
+                                val totalRatio = appBucket.totalBarFraction.coerceIn(0f, 1f)
+                                val appRatio = appBucket.appBarFraction.coerceIn(0f, totalRatio)
+                                if (hasDevActivity) {
+                                    val totalH = maxOf(4.dp.toPx(), totalRatio * chartH)
+                                    val devTopY = baseY - totalH
+                                    val appH = if (appBucket.appAverageValue > 0.0) {
+                                        maxOf(2.5.dp.toPx(), appRatio * chartH).coerceAtMost(totalH)
+                                    } else 0f
+                                    val otherH = (totalH - appH).coerceAtLeast(0f)
+
+                                    if (otherH > 0f) {
+                                        drawRoundRect(
+                                            brush = Brush.verticalGradient(
+                                                colors = listOf(
+                                                    tc.textMuted.copy(alpha = 0.52f * dimFactor),
+                                                    tc.textMuted.copy(alpha = 0.24f * dimFactor)
+                                                ),
+                                                startY = devTopY,
+                                                endY = devTopY + otherH
+                                            ),
+                                            topLeft = Offset(x, devTopY),
+                                            size = Size(barW, otherH),
+                                            cornerRadius = if (appH <= 0f) corner else CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                                        )
+                                    }
+                                    if (appH > 0f) {
+                                        val appTopY = baseY - appH
+                                        val topCol = when {
+                                            isSel -> selectedBarColor
+                                            isPeak -> tc.emerald
+                                            else -> appBarColor
+                                        }
+                                        if (isSel || isPeak) {
+                                            drawCircle(
+                                                brush = Brush.radialGradient(
+                                                    colors = listOf(topCol.copy(alpha = 0.34f), Color.Transparent),
+                                                    center = Offset(cx, appTopY),
+                                                    radius = 12.dp.toPx()
+                                                ),
+                                                radius = 12.dp.toPx(),
+                                                center = Offset(cx, appTopY)
+                                            )
+                                        }
+                                        drawRoundRect(
+                                            brush = Brush.verticalGradient(
+                                                colors = listOf(
+                                                    topCol.copy(alpha = 0.96f * dimFactor),
+                                                    topCol.copy(alpha = 0.48f * dimFactor)
+                                                ),
+                                                startY = appTopY,
+                                                endY = baseY
+                                            ),
+                                            topLeft = Offset(x, appTopY),
+                                            size = Size(barW, appH),
+                                            cornerRadius = CornerRadius(2.8.dp.toPx(), 2.8.dp.toPx())
+                                        )
+                                    }
+                                }
+
+                                if (isPeak) {
+                                    drawCircle(
+                                        color = tc.emerald,
+                                        radius = 2.4.dp.toPx(),
+                                        center = Offset(cx, topPad - 5.dp.toPx())
+                                    )
+                                }
+                            } else {
+                                val ratio = (bucket?.barFraction ?: 0f).coerceIn(0f, 1f)
+                                val hasActivity = (bucket?.averageValue ?: 0.0) > 0.0
+                                val barH = if (hasActivity) maxOf(4.dp.toPx(), ratio * chartH) else 2.dp.toPx()
+                                val y = baseY - barH
+
+                                val baseCol = when {
+                                    isSel -> selectedBarColor
+                                    isPeak -> tc.emerald
+                                    hasActivity -> accent
+                                    else -> tc.cardBorder.copy(alpha = 0.32f)
+                                }
+                                if ((isSel || isPeak) && hasActivity) {
+                                    drawCircle(
+                                        brush = Brush.radialGradient(
+                                            colors = listOf(baseCol.copy(alpha = 0.36f), Color.Transparent),
+                                            center = Offset(cx, y),
+                                            radius = 12.dp.toPx()
+                                        ),
+                                        radius = 12.dp.toPx(),
+                                        center = Offset(cx, y)
+                                    )
+                                }
+                                if (hasActivity) {
+                                    drawRoundRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                baseCol.copy(alpha = (0.68f + 0.32f * ratio) * dimFactor),
+                                                baseCol.copy(alpha = (0.28f + 0.22f * ratio) * dimFactor)
+                                            ),
+                                            startY = y,
+                                            endY = baseY
+                                        ),
+                                        topLeft = Offset(x, y),
+                                        size = Size(barW, barH),
+                                        cornerRadius = corner
+                                    )
+                                } else {
+                                    drawRoundRect(
+                                        color = baseCol,
+                                        topLeft = Offset(x, y),
+                                        size = Size(barW, barH),
+                                        cornerRadius = corner
+                                    )
+                                }
+                                if (isPeak && hasActivity) {
+                                    drawCircle(
+                                        color = tc.emerald,
+                                        radius = 2.4.dp.toPx(),
+                                        center = Offset(cx, topPad - 5.dp.toPx())
+                                    )
+                                }
+                            }
                         }
-                        drawRoundRect(
-                            color = color,
-                            topLeft = Offset(x, y),
-                            size = Size(barW, barH),
-                            cornerRadius = corner
+
+                        // Smooth vertical dashed crosshair line + glowing indicator dot
+                        if (selectedHour != null && selectedHour in 0..23) {
+                            val ax = selectedHour * (barW + gap) + barW / 2f
+                            val dotY = if (hasAppOverlay && contributionHours?.getOrNull(selectedHour) != null) {
+                                val ab = contributionHours[selectedHour]
+                                val r = ab.appBarFraction.coerceIn(0f, 1f)
+                                if (ab.appAverageValue > 0.0) baseY - maxOf(2.5.dp.toPx(), r * chartH) else baseY
+                            } else {
+                                val b = hours.getOrNull(selectedHour)
+                                val r = (b?.barFraction ?: 0f).coerceIn(0f, 1f)
+                                if ((b?.averageValue ?: 0.0) > 0.0) baseY - maxOf(4.dp.toPx(), r * chartH) else baseY
+                            }
+                            drawLine(
+                                color = selectedBarColor.copy(alpha = 0.85f),
+                                start = Offset(ax, topPad - 2.dp.toPx()),
+                                end = Offset(ax, baseY),
+                                strokeWidth = 1.25.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f), 0f)
+                            )
+                            drawCircle(selectedBarColor.copy(alpha = 0.30f), 7.dp.toPx(), Offset(ax, dotY))
+                            drawCircle(selectedBarColor, 3.6.dp.toPx(), Offset(ax, dotY))
+                            drawCircle(Color.White, 1.5.dp.toPx(), Offset(ax, dotY))
+                        }
+                    }
+
+                    // Clamped floating capsule pill anchored to crosshair X
+                    if (selectedHour != null && selectedHour in 0..23) {
+                        var pillW by remember { mutableFloatStateOf(with(density) { 116.dp.toPx() }) }
+                        val anchorX = selectedHour * (barWPx + gapPx) + barWPx / 2f
+                        val marginPx = with(density) { 2.dp.toPx() }
+                        val clampedX = (anchorX - pillW / 2f).coerceIn(
+                            marginPx,
+                            (boxW - pillW - marginPx).coerceAtLeast(marginPx)
                         )
+                        val pillText = if (hasAppOverlay && contributionHours?.getOrNull(selectedHour) != null) {
+                            val ab = contributionHours[selectedHour]
+                            val valStr = if (metric == UsageMetricFilter.ALL) {
+                                TimeAndFormatUtils.formatDurationSeconds(ab.appAvgTimeMs.toLong())
+                            } else {
+                                formatMetricValue(metric, ab.appAverageValue)
+                            }
+                            "%02d:00 • %s/d".format(selectedHour, valStr)
+                        } else {
+                            val b = hours.getOrNull(selectedHour)
+                            val valStr = if (metric == UsageMetricFilter.ALL) {
+                                TimeAndFormatUtils.formatDurationSeconds((b?.avgTimeMs ?: 0.0).toLong())
+                            } else {
+                                formatMetricValue(metric, b?.averageValue ?: 0.0)
+                            }
+                            "%02d:00 • %s".format(selectedHour, valStr)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(clampedX.roundToInt(), 0) }
+                                .onSizeChanged { pillW = it.width.toFloat() }
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
+                                .border(0.9.dp, selectedBarColor.copy(alpha = 0.72f), RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .testTag("24h_profile_crosshair_pill")
+                        ) {
+                            Text(
+                                text = pillText,
+                                style = MonoValueSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                                color = selectedBarColor,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
 
-            Row(modifier = Modifier.fillMaxSize()) {
-                for (h in 0 until 24) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxSize()
-                            .clickable { onSelectHour(h) }
-                            .testTag("24h_profile_bar_$h")
-                    )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 46.dp, top = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                listOf("00h", "06h", "12h", "18h", "23h").forEach { lbl ->
+                    Text(lbl, style = MonoValueSmall.copy(fontSize = 9.5.sp), color = tc.textMuted)
                 }
             }
-        }
 
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            listOf("00h", "06h", "12h", "18h", "23h").forEach { lbl ->
-                Text(lbl, style = MonoValueSmall.copy(fontSize = 10.sp), color = tc.textMuted)
-            }
+            Text(
+                text = if (isDragging) "Sliding crosshair • Release to lock hour" else "Drag or tap across bars to inspect hours",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = if (isDragging) selectedBarColor else tc.textMuted.copy(alpha = 0.75f),
+                modifier = Modifier.padding(start = 46.dp, top = 4.dp)
+            )
         }
 
         if (selectedHour != null && selectedHour in 0..23) {

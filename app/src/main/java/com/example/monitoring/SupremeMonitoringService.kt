@@ -115,6 +115,7 @@ class SupremeMonitoringService : Service() {
     private var samplingJob: Job? = null
     private var maintenanceJob: Job? = null
     private var liveTickerJob: Job? = null
+    private var powerModeNetJob: Job? = null
 
     // Cached committed DB totals for today (reloaded on aggregation/day-change, avoiding DB queries every second)
     private var cachedTodayDate: String = ""
@@ -228,19 +229,17 @@ class SupremeMonitoringService : Service() {
                             forceEvent = true,
                             broadcastDirectionHint = SessionTypes.CHARGING
                         )
-                        // Wake sampling loop immediately if screen was off on battery 60s cadence
-                        if (!isScreenOn) {
-                            restartSamplingLoop(delayFirst = true)
-                        }
+                        // Keep all background services active while charging (screen ON or OFF)
+                        syncPowerSavingMode(isOnCharge = true, delayFirstSample = !isScreenOn)
                         // Re-read after OEM sticky-intent settle delay to capture true powerSource & current
                         delay(900L)
                         collectBatterySample(System.currentTimeMillis(), forceEvent = true)
+                        syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
                     }
                 }
                 Intent.ACTION_POWER_DISCONNECTED -> {
                     lastExplicitPowerBroadcastMs = now
                     lastBroadcastDirection = SessionTypes.DISCHARGING
-                    updateChargingWakeLock(onCharge = false)
                     serviceScope.launch {
                         collectBatterySample(
                             now = now,
@@ -249,6 +248,8 @@ class SupremeMonitoringService : Service() {
                         )
                         delay(900L)
                         collectBatterySample(System.currentTimeMillis(), forceEvent = true)
+                        // Pause all background services only if screen is still OFF and device is now on battery
+                        syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
                     }
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
@@ -270,6 +271,7 @@ class SupremeMonitoringService : Service() {
                         lastBroadcastPowerSource = src
                         serviceScope.launch {
                             collectBatterySample(now, forceEvent = true)
+                            syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
                         }
                     }
                 }
@@ -369,6 +371,7 @@ class SupremeMonitoringService : Service() {
             // CRITICAL: Strictly recover/evaluate interrupted sessions BEFORE registering sticky
             // battery receivers or starting sampling loops so no early sample can race ahead and split a session.
             runCatching { recoverInterruptedSessionsOnStartup() }
+            runCatching { repairCorruptedChargingSessions() }
             runCatching {
                 appContainer.advancedNetworkMonitor.setRetentionDays(currentSettings.liveNetworkRetentionDays)
                 appContainer.advancedNetworkMonitor.recoverOnStartupTransports(
@@ -431,10 +434,8 @@ class SupremeMonitoringService : Service() {
             }
             runCatching { publishHealthStatus() }
 
-            // Start core background loops after initial recovered sample is committed
-            restartSamplingLoop()
-            startLiveTickerLoop()
-            startMaintenanceLoop()
+            // Start or pause background loops based on current screen & charging state
+            syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
 
             // Observe settings changes
             launch {
@@ -467,7 +468,11 @@ class SupremeMonitoringService : Service() {
                     }
                     publishHealthStatus()
                     if (samplingChanged) {
-                        restartSamplingLoop()
+                        if (isScreenOn || isDeviceCurrentlyOnCharge()) {
+                            restartSamplingLoop()
+                        } else {
+                            syncPowerSavingMode(isOnCharge = false)
+                        }
                     }
                 }
             }
@@ -877,9 +882,140 @@ class SupremeMonitoringService : Service() {
         }
     }
 
+    /**
+     * Repairs historical charging sessions whose screen-off mAh / energy were previously cleared
+     * by the discharging-only boundary flag (`screenOffMahUnavailable = true`).
+     */
+    private suspend fun repairCorruptedChargingSessions() {
+        val batteryDao = appContainer.database.batteryDao()
+        val chargingSessions = batteryDao.getAllBatterySessionsSync()
+            .filter { it.sessionType == SessionTypes.CHARGING }
+        for (sess in chargingSessions) {
+            val needsRepair = sess.screenOffMahUnavailable ||
+                sess.boundaryScreenOffMah != null ||
+                sess.boundaryScreenOffEnergyJ != null ||
+                (sess.screenOffMs > 0L && (sess.screenOffMah == null || sess.screenOffEnergyJ == null))
+            if (!needsRepair) continue
+
+            val cleaned = sess.copy(
+                boundaryScreenOffMah = null,
+                boundaryScreenOffEnergyJ = null,
+                screenOffMahUnavailable = false
+            )
+            val samples = batteryDao.getSamplesForSession(sess.id)
+            var nextOnMah = cleaned.screenOnMah
+            var nextOffMah = cleaned.screenOffMah
+            var nextOnEnergyJ = cleaned.screenOnEnergyJ
+            var nextOffEnergyJ = cleaned.screenOffEnergyJ
+            var nextOnAvgW = cleaned.screenOnAvgPowerW
+            var nextOffAvgW = cleaned.screenOffAvgPowerW
+            var nextOnMinW = cleaned.screenOnMinPowerW
+            var nextOnMaxW = cleaned.screenOnMaxPowerW
+            var nextOffMinW = cleaned.screenOffMinPowerW
+            var nextOffMaxW = cleaned.screenOffMaxPowerW
+
+            if (samples.size >= 2) {
+                val pb = BatteryMathEngine.computeSessionPowerBreakdown(samples, isCharging = true)
+                val (sOnMah, sOffMah) = BatteryMathEngine.resolveSessionBoundaryMahSplit(
+                    totalSessionMah = cleaned.deltaMah,
+                    sampleScreenOnMah = pb.screenOnMah ?: cleaned.screenOnMah,
+                    sampleScreenOffMah = pb.screenOffMah ?: cleaned.screenOffMah,
+                    boundaryScreenOffMah = null,
+                    screenOffMahUnavailable = false
+                )
+                nextOnMah = sOnMah ?: nextOnMah
+                nextOffMah = sOffMah ?: nextOffMah
+                nextOnEnergyJ = pb.screenOnEnergyJ ?: nextOnEnergyJ
+                nextOffEnergyJ = pb.screenOffEnergyJ ?: nextOffEnergyJ
+                nextOnAvgW = pb.screenOnAvgW ?: nextOnAvgW
+                nextOffAvgW = pb.screenOffAvgW ?: nextOffAvgW
+                nextOnMinW = pb.screenOnMinW ?: nextOnMinW
+                nextOnMaxW = pb.screenOnMaxW ?: nextOnMaxW
+                nextOffMinW = pb.screenOffMinW ?: nextOffMinW
+                nextOffMaxW = pb.screenOffMaxW ?: nextOffMaxW
+            }
+
+            if (cleaned.screenOffMs > 0L && (nextOffMah == null || nextOffEnergyJ == null)) {
+                val split = BatteryMathEngine.computeSessionScreenSplit(
+                    cleaned.copy(
+                        screenOnMah = nextOnMah,
+                        screenOffMah = nextOffMah,
+                        screenOnEnergyJ = nextOnEnergyJ,
+                        screenOffEnergyJ = nextOffEnergyJ,
+                        screenOnAvgPowerW = nextOnAvgW,
+                        screenOffAvgPowerW = nextOffAvgW
+                    ),
+                    designCapacityMah = currentSettings.designCapacityMah
+                )
+                if (nextOnMah == null) nextOnMah = split.screenOnMah
+                if (nextOffMah == null) nextOffMah = split.screenOffMah
+                if (nextOnEnergyJ == null) nextOnEnergyJ = split.screenOnEnergyJ
+                if (nextOffEnergyJ == null) nextOffEnergyJ = split.screenOffEnergyJ
+            }
+
+            val repaired = cleaned.copy(
+                screenOnMah = nextOnMah,
+                screenOffMah = nextOffMah,
+                screenOnEnergyJ = nextOnEnergyJ,
+                screenOffEnergyJ = nextOffEnergyJ,
+                screenOnAvgPowerW = nextOnAvgW,
+                screenOffAvgPowerW = nextOffAvgW,
+                screenOnMinPowerW = nextOnMinW,
+                screenOnMaxPowerW = nextOnMaxW,
+                screenOffMinPowerW = nextOffMinW,
+                screenOffMaxPowerW = nextOffMaxW
+            )
+            if (repaired != sess) {
+                batteryDao.updateSession(repaired)
+            }
+        }
+    }
+
+    /**
+     * Enforces the battery-saving background execution policy:
+     * - Screen OFF & NOT charging: pause all repeating loops and network monitoring to save battery.
+     * - Screen ON OR charging (screen ON or OFF): keep all monitoring services active and wake lock renewed.
+     */
+    private fun syncPowerSavingMode(
+        isOnCharge: Boolean,
+        delayFirstSample: Boolean = false
+    ) {
+        if (isBackupQuiescing) return
+        val shouldPause = !isScreenOn && !isOnCharge
+        if (shouldPause) {
+            samplingJob?.cancel()
+            samplingJob = null
+            liveTickerJob?.cancel()
+            liveTickerJob = null
+            maintenanceJob?.cancel()
+            maintenanceJob = null
+            releaseChargingWakeLock()
+            powerModeNetJob?.cancel()
+            powerModeNetJob = serviceScope.launch {
+                runCatching { appContainer.advancedNetworkMonitor.setScreenOffPaused(true) }
+            }
+        } else {
+            powerModeNetJob?.cancel()
+            powerModeNetJob = serviceScope.launch {
+                runCatching { appContainer.advancedNetworkMonitor.setScreenOffPaused(false) }
+            }
+            updateChargingWakeLock(isOnCharge)
+            if (samplingJob?.isActive != true || delayFirstSample) {
+                restartSamplingLoop(delayFirst = delayFirstSample)
+            }
+            if (liveTickerJob?.isActive != true) {
+                startLiveTickerLoop()
+            }
+            if (maintenanceJob?.isActive != true) {
+                startMaintenanceLoop()
+            }
+        }
+    }
+
     private fun restartSamplingLoop(delayFirst: Boolean = false) {
         samplingJob?.cancel()
         if (isBackupQuiescing) return
+        if (!isScreenOn && !isDeviceCurrentlyOnCharge()) return
         samplingJob = serviceScope.launch {
             if (delayFirst) {
                 delay(computeEffectiveSamplingIntervalMs())
@@ -887,14 +1023,14 @@ class SupremeMonitoringService : Service() {
             while (isActive && !isBackupQuiescing) {
                 val now = System.currentTimeMillis()
                 val onCharge = isDeviceCurrentlyOnCharge()
+                if (!isScreenOn && !onCharge) {
+                    break
+                }
+                if (onCharge) {
+                    updateChargingWakeLock(onCharge = true)
+                }
                 if (currentSettings.batteryMonitoringEnabled) {
-                    // Always keep sampling active when screen is ON or when phone is ON CHARGE (even if screen is OFF)
-                    if (isScreenOn || onCharge) {
-                        collectBatterySample(now, forceEvent = false)
-                    } else if (!currentSettings.adaptiveLowPowerSampling) {
-                        // On battery with adaptive low-power disabled: low-power 60s screen-off polling
-                        collectBatterySample(now, forceEvent = false)
-                    }
+                    collectBatterySample(now, forceEvent = false)
                 }
                 val intervalMs = computeEffectiveSamplingIntervalMs(onCharge)
                 delay(intervalMs)
@@ -1104,8 +1240,13 @@ class SupremeMonitoringService : Service() {
         maintenanceJob = serviceScope.launch {
             var tickCount = 0
             while (isActive && !isBackupQuiescing) {
-                delay(15_000L) // Every 15s while screen ON: refresh network & live counters
+                delay(15_000L) // Every 15s while screen ON or charging
                 if (isBackupQuiescing) break
+                val onCharge = isDeviceCurrentlyOnCharge()
+                if (!isScreenOn && !onCharge) break
+                if (onCharge) {
+                    updateChargingWakeLock(onCharge = true)
+                }
                 tickCount++
                 try {
                     val loopNow = System.currentTimeMillis()
@@ -1114,6 +1255,8 @@ class SupremeMonitoringService : Service() {
                         appContainer.aggregationEngine.runAggregation()
                         refreshNetworkAndTodayCounters(forceNetworkRead = false)
                         reloadTodayCommittedCache()
+                        publishLiveCountersTick(loopNow)
+                    } else if (onCharge) {
                         publishLiveCountersTick(loopNow)
                     }
                     // Independent 60s True Battery Use delta collection (only while enabled)
@@ -1734,9 +1877,10 @@ class SupremeMonitoringService : Service() {
         }
         screenStateStartMs = now
         lastScreenOffAccountedMs = now
+        val onChargeAtOff = isDeviceCurrentlyOnCharge() || reading.isCharging || reading.powerSource != PowerSources.BATTERY
         screenOffStartChargeUah = reading.chargeCounterUah
         screenOffStartLevelPct = reading.levelPct
-        screenOffHadCharging = reading.isCharging
+        screenOffHadCharging = onChargeAtOff
         runCatching {
             appContainer.settingsStore.updateOpenTrackingCheckpoints(
                 screenStartMs = 0L,
@@ -1746,7 +1890,7 @@ class SupremeMonitoringService : Service() {
                 fgAliveMs = 0L
             )
         }
-        updateChargingWakeLock(isDeviceCurrentlyOnCharge() || reading.isCharging || reading.powerSource != PowerSources.BATTERY)
+        syncPowerSavingMode(isOnCharge = onChargeAtOff)
 
         appContainer.telemetryBus.setAccessibilityResolution(null, 0L)
         appContainer.telemetryBus.updateForeground(
@@ -1779,7 +1923,11 @@ class SupremeMonitoringService : Service() {
     private suspend fun handleScreenOnLocked(now: Long, triggerAsyncPostSync: Boolean = true) {
         if (isScreenOn) return
         val reading = readHardwareBattery(now)
-        if (reading.isCharging) screenOffHadCharging = true
+        val wakeNetSyncStartMs = screenStateStartMs
+        val isChargingSession = activeSession?.sessionType == SessionTypes.CHARGING
+        if (reading.isCharging || isChargingSession) {
+            screenOffHadCharging = true
+        }
 
         val offDurationMs = (now - screenStateStartMs).coerceAtLeast(0L)
         val boundaryDelta = BatteryMathEngine.computeScreenOffBoundaryDischarge(
@@ -1806,9 +1954,9 @@ class SupremeMonitoringService : Service() {
                     startLevelPct = screenOffStartLevelPct,
                     endLevelPct = reading.levelPct,
                     hadChargingInterruption = screenOffHadCharging,
-                    deviceDischargeMah = boundaryDelta.dischargeMah,
-                    deviceEnergyJ = estOffEnergyJ,
-                    quality = boundaryDelta.quality,
+                    deviceDischargeMah = if (screenOffHadCharging) null else boundaryDelta.dischargeMah,
+                    deviceEnergyJ = if (screenOffHadCharging) null else estOffEnergyJ,
+                    quality = if (screenOffHadCharging) MeasurementQuality.PARTIAL else boundaryDelta.quality,
                     isAggregated = false
                 )
             )
@@ -1827,38 +1975,79 @@ class SupremeMonitoringService : Service() {
             val sessOffStart = maxOf(screenStateStartMs, lastScreenOffAccountedMs, sess.startTime)
             val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
             val nextIntervalCount = sess.screenOffIntervalCount + 1
-            val validBoundary = !screenOffHadCharging && boundaryDelta.dischargeMah != null
-            val nextBoundaryOffMah: Double?
-            val nextBoundaryOffEnergyJ: Double?
-            val nextUnavailable: Boolean
-            if (validBoundary && !sess.screenOffMahUnavailable) {
-                nextBoundaryOffMah = addNullable(sess.boundaryScreenOffMah, boundaryDelta.dischargeMah)
-                nextBoundaryOffEnergyJ = addNullable(sess.boundaryScreenOffEnergyJ, estOffEnergyJ)
-                nextUnavailable = false
+
+            val updated = if (sess.sessionType == SessionTypes.CHARGING) {
+                // Charging sessions are actively sampled while screen is off: preserve sample-integrated
+                // screenOffMah & screenOffEnergyJ and never stamp discharging boundary flags on them.
+                sess.copy(
+                    screenOffMs = sess.screenOffMs + remainingOffForSession,
+                    boundaryScreenOffMah = null,
+                    boundaryScreenOffEnergyJ = null,
+                    screenOffMahUnavailable = false,
+                    screenOffIntervalCount = nextIntervalCount
+                ).also { upd ->
+                    activeSessionCheckpoint = activeSessionCheckpoint?.takeIf { it.sessionId == upd.id }?.copy(
+                        boundaryScreenOffMah = null,
+                        boundaryScreenOffEnergyJ = null,
+                        screenOffMahUnavailable = false,
+                        screenOffIntervalCount = nextIntervalCount,
+                        updatedAtMs = now
+                    )?.also { appContainer.database.batteryDao().upsertCheckpoint(it) }
+                }
             } else {
-                // Missing charge counter or charging interruption: mark OFF mAh unavailable; never shift to ON.
-                nextBoundaryOffMah = null
-                nextBoundaryOffEnergyJ = null
-                nextUnavailable = true
+                val validBoundary = !screenOffHadCharging && boundaryDelta.dischargeMah != null
+                val nextBoundaryOffMah: Double?
+                val nextBoundaryOffEnergyJ: Double?
+                val nextUnavailable: Boolean
+                if (validBoundary && !sess.screenOffMahUnavailable) {
+                    nextBoundaryOffMah = addNullable(sess.boundaryScreenOffMah, boundaryDelta.dischargeMah)
+                    nextBoundaryOffEnergyJ = addNullable(sess.boundaryScreenOffEnergyJ, estOffEnergyJ)
+                    nextUnavailable = false
+                } else {
+                    // Missing charge counter or charging interruption: mark OFF mAh unavailable; never shift to ON.
+                    nextBoundaryOffMah = null
+                    nextBoundaryOffEnergyJ = null
+                    nextUnavailable = true
+                }
+                val endChargeMah = reading.chargeCounterUah?.div(1000.0) ?: sess.finalChargeMah
+                val updatedDeltaMah = SessionContinuityEngine.computeSegmentIsolatedDeltaMah(
+                    baseDeltaMah = segmentBaseDeltaMah,
+                    segmentStartChargeMah = segmentStartChargeMah,
+                    currentChargeMah = endChargeMah,
+                    isCharging = false,
+                    fallbackAccumulatedMah = sess.deltaMah
+                ) ?: sess.deltaMah
+                val (resolvedOnMah, resolvedOffMah) = BatteryMathEngine.resolveSessionBoundaryMahSplit(
+                    totalSessionMah = updatedDeltaMah,
+                    sampleScreenOnMah = sess.screenOnMah,
+                    sampleScreenOffMah = null,
+                    boundaryScreenOffMah = nextBoundaryOffMah,
+                    screenOffMahUnavailable = nextUnavailable
+                )
+                sess.copy(
+                    finalPct = reading.levelPct.takeIf { it >= 0 } ?: sess.finalPct,
+                    finalChargeMah = endChargeMah,
+                    deltaMah = updatedDeltaMah,
+                    screenOffMs = sess.screenOffMs + remainingOffForSession,
+                    screenOnMah = resolvedOnMah,
+                    screenOffMah = resolvedOffMah,
+                    screenOffEnergyJ = if (nextUnavailable) null else nextBoundaryOffEnergyJ,
+                    boundaryScreenOffMah = nextBoundaryOffMah,
+                    boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
+                    screenOffMahUnavailable = nextUnavailable,
+                    screenOffIntervalCount = nextIntervalCount
+                ).also { upd ->
+                    activeSessionCheckpoint = activeSessionCheckpoint?.takeIf { it.sessionId == upd.id }?.copy(
+                        boundaryScreenOffMah = nextBoundaryOffMah,
+                        boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
+                        screenOffMahUnavailable = nextUnavailable,
+                        screenOffIntervalCount = nextIntervalCount,
+                        updatedAtMs = now
+                    )?.also { appContainer.database.batteryDao().upsertCheckpoint(it) }
+                }
             }
-            val updated = sess.copy(
-                screenOffMs = sess.screenOffMs + remainingOffForSession,
-                screenOffMah = if (nextUnavailable) null else nextBoundaryOffMah,
-                screenOffEnergyJ = if (nextUnavailable) null else nextBoundaryOffEnergyJ,
-                boundaryScreenOffMah = nextBoundaryOffMah,
-                boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
-                screenOffMahUnavailable = nextUnavailable,
-                screenOffIntervalCount = nextIntervalCount
-            )
             activeSession = updated
             appContainer.database.batteryDao().updateSession(updated)
-            activeSessionCheckpoint = activeSessionCheckpoint?.takeIf { it.sessionId == updated.id }?.copy(
-                boundaryScreenOffMah = nextBoundaryOffMah,
-                boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
-                screenOffMahUnavailable = nextUnavailable,
-                screenOffIntervalCount = nextIntervalCount,
-                updatedAtMs = now
-            )?.also { appContainer.database.batteryDao().upsertCheckpoint(it) }
             lastSampleTimestampMs = wakeAnchorTs
         } ?: run {
             lastSampleTimestampMs = now
@@ -1883,14 +2072,20 @@ class SupremeMonitoringService : Service() {
         )
 
         if (triggerAsyncPostSync) {
+            syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
             serviceScope.launch {
                 appContainer.aggregationEngine.runAggregation()
                 reloadTodayCommittedCache()
                 collectBatterySample(System.currentTimeMillis(), forceEvent = true)
-                // Re-read network counters on wake so any aggregated screen-off mobile delta
-                // emits exactly ONE relative warning with the actual bytes consumed.
-                if (currentSettings.networkMonitoringEnabled && currentSettings.mobileRelativeWarningEnabled) {
-                    runCatching { refreshNetworkAndTodayCounters(forceNetworkRead = true) }
+                // Always sync OS hourly network buckets on wake so screen-off Wi-Fi & mobile usage
+                // is attributed to the actual apps at the actual timeline hours.
+                if (currentSettings.networkMonitoringEnabled) {
+                    runCatching {
+                        refreshNetworkAndTodayCounters(
+                            forceNetworkRead = true,
+                            sinceEpochMs = wakeNetSyncStartMs
+                        )
+                    }
                 } else {
                     publishLiveCountersTick(System.currentTimeMillis())
                 }
@@ -2238,9 +2433,6 @@ class SupremeMonitoringService : Service() {
         lastBroadcastDirection = desiredType
         lastBroadcastPowerSource = r.powerSource
         updateChargingWakeLock(isChargingDir || r.powerSource != PowerSources.BATTERY)
-        if (isChargingDir && !isScreenOn) {
-            screenOffHadCharging = true
-        }
 
         val batteryDao = appContainer.database.batteryDao()
         val usbDao = appContainer.database.usbAndPowerDao()
@@ -2255,8 +2447,56 @@ class SupremeMonitoringService : Service() {
             justTransitioned = true
             // Finalize previous session of the opposite type using segment-isolated duration
             if (session != null) {
-                finalizeBatterySessionLocked(session, now, batteryDao)
+                val finalizedPrev = if (!isScreenOn &&
+                    session.sessionType == SessionTypes.DISCHARGING &&
+                    desiredType == SessionTypes.CHARGING &&
+                    !screenOffHadCharging &&
+                    screenStateStartMs > 0L
+                ) {
+                    // Plugged in during a pure discharging screen-off span [T_off, T_plug]:
+                    // close that span with exact boundary delta Q_off - Q_plug before finalizing!
+                    closeDischargingScreenOffSpanLocked(now, r, session)
+                } else if (!isScreenOn &&
+                    session.sessionType == SessionTypes.CHARGING &&
+                    desiredType == SessionTypes.DISCHARGING &&
+                    screenStateStartMs > 0L
+                ) {
+                    // Unplugged while screen is still off: record the charging screen-off span
+                    // without attributing charge gain as discharge, then re-anchor for pure discharging.
+                    val offDurMs = (now - screenStateStartMs).coerceAtLeast(0L)
+                    if (currentSettings.screenTimeTrackingEnabled && offDurMs >= 1_000L) {
+                        appContainer.database.usageDao().insertRawScreenSession(
+                            RawScreenSessionEntity(
+                                type = SessionTypes.SCREEN_OFF,
+                                startTime = screenStateStartMs,
+                                endTime = now,
+                                localDate = TimeAndFormatUtils.formatLocalDate(screenStateStartMs),
+                                startChargeUah = screenOffStartChargeUah,
+                                endChargeUah = r.chargeCounterUah,
+                                startLevelPct = screenOffStartLevelPct,
+                                endLevelPct = r.levelPct.takeIf { it >= 0 },
+                                hadChargingInterruption = true,
+                                deviceDischargeMah = null,
+                                deviceEnergyJ = null,
+                                quality = MeasurementQuality.PARTIAL,
+                                isAggregated = false
+                            )
+                        )
+                    }
+                    screenStateStartMs = now
+                    lastScreenOffAccountedMs = now
+                    screenOffStartChargeUah = r.chargeCounterUah
+                    screenOffStartLevelPct = r.levelPct.takeIf { it >= 0 }
+                    screenOffHadCharging = false
+                    session
+                } else {
+                    session
+                }
+                finalizeBatterySessionLocked(finalizedPrev, now, batteryDao)
                 session = null
+            }
+            if (isChargingDir && !isScreenOn) {
+                screenOffHadCharging = true
             }
 
             // Evaluate strict <= 120,000 ms timestamp continuity for the latest session of desiredType
@@ -2561,9 +2801,9 @@ class SupremeMonitoringService : Service() {
                             samples = allSamples,
                             isCharging = isChargingDir,
                             nowMs = now,
-                            boundaryScreenOffMah = session.boundaryScreenOffMah,
-                            boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
-                            screenOffMahUnavailable = session.screenOffMahUnavailable,
+                            boundaryScreenOffMah = if (isChargingDir) null else session.boundaryScreenOffMah,
+                            boundaryScreenOffEnergyJ = if (isChargingDir) null else session.boundaryScreenOffEnergyJ,
+                            screenOffMahUnavailable = if (isChargingDir) false else session.screenOffMahUnavailable,
                             screenOffIntervalCount = session.screenOffIntervalCount
                         )
                     }
@@ -2693,6 +2933,123 @@ class SupremeMonitoringService : Service() {
         }
     }
 
+    /**
+     * Closes a pure discharging screen-off interval `[T_off, T_plug]` when external power is
+     * connected while the screen is still off. Calculates the exact boundary-sample discharge
+     * delta (`Q_off - Q_plug`), records the `SCREEN_OFF` row without charging interruption,
+     * updates the discharging session BEFORE finalization, re-anchors screen-off tracking for the
+     * upcoming charging segment, and triggers a network sync for the completed sleep span.
+     */
+    private suspend fun closeDischargingScreenOffSpanLocked(
+        now: Long,
+        reading: HardwareBatteryReading,
+        session: BatterySessionEntity
+    ): BatterySessionEntity {
+        val prevOffStartMs = screenStateStartMs
+        val offDurationMs = (now - prevOffStartMs).coerceAtLeast(0L)
+        val boundaryDelta = BatteryMathEngine.computeScreenOffBoundaryDischarge(
+            startChargeUah = screenOffStartChargeUah,
+            endChargeUah = reading.chargeCounterUah,
+            startLevelPct = screenOffStartLevelPct,
+            endLevelPct = reading.levelPct,
+            hadChargingInterruption = false
+        )
+        val estOffEnergyJ = if (boundaryDelta.dischargeMah != null &&
+            reading.voltageMv != null && reading.voltageMv > 0
+        ) {
+            boundaryDelta.dischargeMah * (reading.voltageMv / 1000.0) * 3.6
+        } else null
+
+        if (currentSettings.screenTimeTrackingEnabled && offDurationMs >= 1_000L) {
+            appContainer.database.usageDao().insertRawScreenSession(
+                RawScreenSessionEntity(
+                    type = SessionTypes.SCREEN_OFF,
+                    startTime = prevOffStartMs,
+                    endTime = now,
+                    localDate = TimeAndFormatUtils.formatLocalDate(prevOffStartMs),
+                    startChargeUah = screenOffStartChargeUah,
+                    endChargeUah = reading.chargeCounterUah,
+                    startLevelPct = screenOffStartLevelPct,
+                    endLevelPct = reading.levelPct.takeIf { it >= 0 },
+                    hadChargingInterruption = false,
+                    deviceDischargeMah = boundaryDelta.dischargeMah,
+                    deviceEnergyJ = estOffEnergyJ,
+                    quality = boundaryDelta.quality,
+                    isAggregated = false
+                )
+            )
+        }
+
+        val sessOffStart = maxOf(prevOffStartMs, lastScreenOffAccountedMs, session.startTime)
+        val remainingOffForSession = (now - sessOffStart).coerceAtLeast(0L)
+        val nextIntervalCount = session.screenOffIntervalCount + 1
+        val validBoundary = boundaryDelta.dischargeMah != null
+        val nextBoundaryOffMah: Double?
+        val nextBoundaryOffEnergyJ: Double?
+        val nextUnavailable: Boolean
+        if (validBoundary && !session.screenOffMahUnavailable) {
+            nextBoundaryOffMah = addNullable(session.boundaryScreenOffMah, boundaryDelta.dischargeMah)
+            nextBoundaryOffEnergyJ = addNullable(session.boundaryScreenOffEnergyJ, estOffEnergyJ)
+            nextUnavailable = false
+        } else {
+            nextBoundaryOffMah = null
+            nextBoundaryOffEnergyJ = null
+            nextUnavailable = true
+        }
+
+        val endChargeMah = reading.chargeCounterUah?.div(1000.0) ?: session.finalChargeMah
+        val updatedDeltaMah = SessionContinuityEngine.computeSegmentIsolatedDeltaMah(
+            baseDeltaMah = segmentBaseDeltaMah,
+            segmentStartChargeMah = segmentStartChargeMah,
+            currentChargeMah = endChargeMah,
+            isCharging = false,
+            fallbackAccumulatedMah = session.deltaMah
+        ) ?: session.deltaMah
+        val (resolvedOnMah, resolvedOffMah) = BatteryMathEngine.resolveSessionBoundaryMahSplit(
+            totalSessionMah = updatedDeltaMah,
+            sampleScreenOnMah = session.screenOnMah,
+            sampleScreenOffMah = null,
+            boundaryScreenOffMah = nextBoundaryOffMah,
+            screenOffMahUnavailable = nextUnavailable
+        )
+
+        val updatedSession = session.copy(
+            finalPct = reading.levelPct.takeIf { it >= 0 } ?: session.finalPct,
+            finalChargeMah = endChargeMah,
+            deltaMah = updatedDeltaMah,
+            screenOffMs = session.screenOffMs + remainingOffForSession,
+            screenOnMah = resolvedOnMah,
+            screenOffMah = resolvedOffMah,
+            screenOffEnergyJ = if (nextUnavailable) null else nextBoundaryOffEnergyJ,
+            boundaryScreenOffMah = nextBoundaryOffMah,
+            boundaryScreenOffEnergyJ = nextBoundaryOffEnergyJ,
+            screenOffMahUnavailable = nextUnavailable,
+            screenOffIntervalCount = nextIntervalCount
+        )
+
+        // Prevent finalizeBatterySessionLocked from double-counting remainingOffForSession
+        lastScreenOffAccountedMs = now
+
+        // Re-anchor screen-off tracking cleanly for the incoming charging segment [T_plug, ...]
+        screenStateStartMs = now
+        screenOffStartChargeUah = reading.chargeCounterUah
+        screenOffStartLevelPct = reading.levelPct.takeIf { it >= 0 }
+        screenOffHadCharging = true
+
+        if (currentSettings.networkMonitoringEnabled && prevOffStartMs > 0L) {
+            serviceScope.launch {
+                runCatching { appContainer.aggregationEngine.runAggregation() }
+                runCatching {
+                    refreshNetworkAndTodayCounters(
+                        forceNetworkRead = true,
+                        sinceEpochMs = prevOffStartMs
+                    )
+                }
+            }
+        }
+        return updatedSession
+    }
+
     private suspend fun finalizeBatterySessionLocked(
         session: BatterySessionEntity,
         endTimeMs: Long,
@@ -2739,9 +3096,12 @@ class SupremeMonitoringService : Service() {
             ?: powerBreakdown.activeCurrentMa
             ?: session.avgCurrentMa
         val finalScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ ?: session.screenOnEnergyJ
+        val effectiveBoundaryOffMah = if (isCharging) null else session.boundaryScreenOffMah
+        val effectiveBoundaryOffEnergyJ = if (isCharging) null else session.boundaryScreenOffEnergyJ
+        val effectiveOffUnavailable = if (isCharging) false else session.screenOffMahUnavailable
         val finalScreenOffEnergyJ = when {
-            session.screenOffMahUnavailable -> null
-            session.boundaryScreenOffEnergyJ != null -> session.boundaryScreenOffEnergyJ
+            effectiveOffUnavailable -> null
+            effectiveBoundaryOffEnergyJ != null -> effectiveBoundaryOffEnergyJ
             else -> powerBreakdown.screenOffEnergyJ ?: session.screenOffEnergyJ
         }
         val totalSessMah = session.deltaMah
@@ -2749,8 +3109,8 @@ class SupremeMonitoringService : Service() {
             totalSessionMah = totalSessMah,
             sampleScreenOnMah = powerBreakdown.screenOnMah ?: session.screenOnMah,
             sampleScreenOffMah = powerBreakdown.screenOffMah ?: session.screenOffMah,
-            boundaryScreenOffMah = session.boundaryScreenOffMah,
-            screenOffMahUnavailable = session.screenOffMahUnavailable
+            boundaryScreenOffMah = effectiveBoundaryOffMah,
+            screenOffMahUnavailable = effectiveOffUnavailable
         )
 
         val fallbackScreenOffAvgW = BatteryMathEngine.computeAveragePowerWatts(finalScreenOffEnergyJ, finalScreenOffMs)
@@ -2783,6 +3143,9 @@ class SupremeMonitoringService : Service() {
             estimatedCapacityMah = capacityEval.estimatedCapacityMah,
             eligibilityReason = capacityEval.reason,
             compressedProfileJson = compressedProfile,
+            boundaryScreenOffMah = effectiveBoundaryOffMah,
+            boundaryScreenOffEnergyJ = effectiveBoundaryOffEnergyJ,
+            screenOffMahUnavailable = effectiveOffUnavailable,
             isFinalized = true
         )
         val ckptForDriftCheck = if (session.id == activeSession?.id) activeSessionCheckpoint else null
@@ -3069,9 +3432,7 @@ class SupremeMonitoringService : Service() {
             }
             appContainer.advancedNetworkMonitor.resumeAfterBackupQuiesceIfEnabled()
             isBackupQuiescing = false
-            restartSamplingLoop(delayFirst = false)
-            startLiveTickerLoop()
-            startMaintenanceLoop()
+            syncPowerSavingMode(isOnCharge = isDeviceCurrentlyOnCharge())
         }
     }
 
@@ -3141,7 +3502,8 @@ class SupremeMonitoringService : Service() {
 
     private suspend fun refreshNetworkAndTodayCounters(
         forceNetworkRead: Boolean = false,
-        persistToDb: Boolean = true
+        persistToDb: Boolean = true,
+        sinceEpochMs: Long = 0L
     ) {
         val now = System.currentTimeMillis()
         val installMs = appContainer.settingsStore.ensureInstallTimestamp()
@@ -3175,7 +3537,7 @@ class SupremeMonitoringService : Service() {
             tetherMobTx = if (netTotals.statsAvailable) netTotals.tetheringMobileTxBytes else null
             statsAvail = netTotals.statsAvailable
 
-            // Sync true per-hour OS network buckets (including midnight rollover for yesterday)
+            // Sync true per-hour OS network buckets (including midnight rollover for yesterday and long sleeps)
             // instead of dumping cumulative deltas into the current wake-up hour.
             if (persistToDb && statsAvail && (forceNetworkRead || (now - lastNetworkSyncMs) >= 30_000L)) {
                 val todayStr = TimeAndFormatUtils.todayLocalDate(now)
@@ -3183,7 +3545,8 @@ class SupremeMonitoringService : Service() {
                 val syncedHourly = syncRecentHourlyNetworkBuckets(
                     now = now,
                     installMs = installMs,
-                    includeYesterday = includeYesterday
+                    includeYesterday = includeYesterday,
+                    sinceEpochMs = sinceEpochMs
                 )
                 if (!syncedHourly) {
                     persistNetworkToTodayAggregates(now, netTotals)
@@ -3334,7 +3697,7 @@ class SupremeMonitoringService : Service() {
             existingDev.mobileTxBytes != deltaMobTx
 
         if (devChanged) {
-            usageDao.upsertHourlyDeviceAggregate(updatedDev)
+            usageDao.upsertMeasuredHourlyDevicePreservingRecovered(updatedDev)
         }
 
         // Load all today's hourly app rows ONCE (avoids O(N^2) DB reads per UID)
@@ -3407,7 +3770,7 @@ class SupremeMonitoringService : Service() {
                 mobileRxBytes = nextMrx,
                 mobileTxBytes = nextMtx
             )
-            usageDao.upsertHourlyAppAggregate(updatedApp)
+            usageDao.upsertMeasuredHourlyAppPreservingRecovered(updatedApp)
             anyAppChanged = true
         }
 
@@ -3425,13 +3788,21 @@ class SupremeMonitoringService : Service() {
     private suspend fun syncRecentHourlyNetworkBuckets(
         now: Long,
         installMs: Long,
-        includeYesterday: Boolean
+        includeYesterday: Boolean,
+        sinceEpochMs: Long = 0L
     ): Boolean {
         val todayStartMs = maxOf(TimeAndFormatUtils.startOfLocalDay(now), installMs)
-        val syncStartMs = if (includeYesterday) {
+        val defaultStartMs = if (includeYesterday) {
             maxOf(TimeAndFormatUtils.startOfLocalDay(todayStartMs - 1_000L), installMs)
         } else {
             todayStartMs
+        }
+        val maxLookbackMs = TimeAndFormatUtils.startOfLocalDay(now - 7L * 86_400_000L)
+        val syncStartMs = if (sinceEpochMs > 0L) {
+            val sleepDayStartMs = TimeAndFormatUtils.startOfLocalDay(sinceEpochMs)
+            maxOf(minOf(defaultStartMs, sleepDayStartMs), installMs, maxLookbackMs)
+        } else {
+            defaultStartMs
         }
         if (now <= syncStartMs) return false
 
@@ -3499,7 +3870,7 @@ class SupremeMonitoringService : Service() {
                     existingDev.mobileTxBytes != nextDevMTx
 
                 if (devChanged) {
-                    usageDao.upsertHourlyDeviceAggregate(
+                    usageDao.upsertMeasuredHourlyDevicePreservingRecovered(
                         (existingDev ?: HourlyDeviceAggregateEntity(
                             hourStartEpoch = hourStart,
                             localDate = dateStr,
@@ -3569,7 +3940,7 @@ class SupremeMonitoringService : Service() {
                             val identity = appContainer.networkAndUsageReader.resolveAppIdentity(primaryPkg, now)
                             usageDao.upsertAppIdentity(identity)
                         }
-                        usageDao.upsertHourlyAppAggregate(
+                        usageDao.upsertMeasuredHourlyAppPreservingRecovered(
                             (curApp ?: HourlyAppAggregateEntity(
                                 packageName = primaryPkg,
                                 hourStartEpoch = hourStart,
@@ -3700,9 +4071,9 @@ class SupremeMonitoringService : Service() {
         }
         val rebuilt = if (watermark.sampleCount == 0) {
             IncrementalBatteryReducer.emptyCheckpoint(session.id, isCharging, nowMs).copy(
-                boundaryScreenOffMah = session.boundaryScreenOffMah,
-                boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
-                screenOffMahUnavailable = session.screenOffMahUnavailable,
+                boundaryScreenOffMah = if (isCharging) null else session.boundaryScreenOffMah,
+                boundaryScreenOffEnergyJ = if (isCharging) null else session.boundaryScreenOffEnergyJ,
+                screenOffMahUnavailable = if (isCharging) false else session.screenOffMahUnavailable,
                 screenOffIntervalCount = session.screenOffIntervalCount
             )
         } else {
@@ -3712,9 +4083,9 @@ class SupremeMonitoringService : Service() {
                 samples = allSamples,
                 isCharging = isCharging,
                 nowMs = nowMs,
-                boundaryScreenOffMah = session.boundaryScreenOffMah,
-                boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
-                screenOffMahUnavailable = session.screenOffMahUnavailable,
+                boundaryScreenOffMah = if (isCharging) null else session.boundaryScreenOffMah,
+                boundaryScreenOffEnergyJ = if (isCharging) null else session.boundaryScreenOffEnergyJ,
+                screenOffMahUnavailable = if (isCharging) false else session.screenOffMahUnavailable,
                 screenOffIntervalCount = session.screenOffIntervalCount
             )
         }
@@ -3763,9 +4134,9 @@ class SupremeMonitoringService : Service() {
                             samples = allSamples,
                             isCharging = isChargingDir,
                             nowMs = timestampMs,
-                            boundaryScreenOffMah = session.boundaryScreenOffMah,
-                            boundaryScreenOffEnergyJ = session.boundaryScreenOffEnergyJ,
-                            screenOffMahUnavailable = session.screenOffMahUnavailable,
+                            boundaryScreenOffMah = if (isChargingDir) null else session.boundaryScreenOffMah,
+                            boundaryScreenOffEnergyJ = if (isChargingDir) null else session.boundaryScreenOffEnergyJ,
+                            screenOffMahUnavailable = if (isChargingDir) false else session.screenOffMahUnavailable,
                             screenOffIntervalCount = session.screenOffIntervalCount
                         )
                     }
@@ -3818,9 +4189,12 @@ class SupremeMonitoringService : Service() {
         }
         val newScreenOnEnergyJ = powerBreakdown.screenOnEnergyJ
             ?: if (isScreenOn) addNullable(session.screenOnEnergyJ, stepEnergyJ) else session.screenOnEnergyJ
+        val effectiveBoundaryOffMah = if (isChargingDir) null else session.boundaryScreenOffMah
+        val effectiveBoundaryOffEnergyJ = if (isChargingDir) null else session.boundaryScreenOffEnergyJ
+        val effectiveOffUnavailable = if (isChargingDir) false else session.screenOffMahUnavailable
         val newScreenOffEnergyJ = when {
-            session.screenOffMahUnavailable -> null
-            session.boundaryScreenOffEnergyJ != null -> session.boundaryScreenOffEnergyJ
+            effectiveOffUnavailable -> null
+            effectiveBoundaryOffEnergyJ != null -> effectiveBoundaryOffEnergyJ
             else -> powerBreakdown.screenOffEnergyJ
                 ?: if (!isScreenOn) addNullable(session.screenOffEnergyJ, stepEnergyJ) else session.screenOffEnergyJ
         }
@@ -3830,8 +4204,8 @@ class SupremeMonitoringService : Service() {
             totalSessionMah = deltaMahIsolated,
             sampleScreenOnMah = powerBreakdown.screenOnMah ?: rawStepOnMah,
             sampleScreenOffMah = powerBreakdown.screenOffMah ?: rawStepOffMah,
-            boundaryScreenOffMah = session.boundaryScreenOffMah,
-            screenOffMahUnavailable = session.screenOffMahUnavailable
+            boundaryScreenOffMah = effectiveBoundaryOffMah,
+            screenOffMahUnavailable = effectiveOffUnavailable
         )
 
         val newSampleCount = if (incrementSampleCount) session.sampleCount + 1 else session.sampleCount
@@ -3881,6 +4255,9 @@ class SupremeMonitoringService : Service() {
                 plateauUncertain = powerBreakdown.plateauUncertain,
                 totalEnergyJ = newTotalEnergyJ,
                 avgTempC = powerBreakdown.avgTempC ?: reading.tempTenthsC?.div(10.0) ?: session.avgTempC,
+                boundaryScreenOffMah = effectiveBoundaryOffMah,
+                boundaryScreenOffEnergyJ = effectiveBoundaryOffEnergyJ,
+                screenOffMahUnavailable = effectiveOffUnavailable,
                 sampleCount = newSampleCount
             ),
             runningAvgCurrentMa = runningAvgCurrentMa,

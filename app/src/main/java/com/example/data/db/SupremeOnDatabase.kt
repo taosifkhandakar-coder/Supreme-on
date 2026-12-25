@@ -30,8 +30,6 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MonitoringSessionAppUsageEntity::class,
         MonitoringIntervalAppUsageEntity::class,
         MeasuredCoverageHourEntity::class,
-        RecoveredHourlyAppScreenEntity::class,
-        RecoveredHourlyDeviceScreenEntity::class,
         RecoveredDailyScreenEntity::class,
         EstimatedHourlyAppEntity::class,
         EstimatedHourlyDeviceEntity::class,
@@ -46,7 +44,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RecoveredCoverageHourEntity::class,
         RecoveredAppCoverageHourEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class SupremeOnDatabase : RoomDatabase() {
@@ -61,7 +59,7 @@ abstract class SupremeOnDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "supreme_on.db"
-        const val SCHEMA_VERSION = 10
+        const val SCHEMA_VERSION = 11
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -1000,6 +998,228 @@ abstract class SupremeOnDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add unified Recovered (H) columns to hourly_app_aggregates
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredForegroundMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredOnBatteryForegroundMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredChargingForegroundMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredSessionCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredLaunchCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredAttributedMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredAttributedEnergyJ` REAL")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredWifiRxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredWifiTxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredMobileRxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredMobileTxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredQuality` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredConfidence` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredSourceTier` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `hourly_app_aggregates` ADD COLUMN `recoveredUpdatedAtMs` INTEGER NOT NULL DEFAULT 0")
+
+                // 2. Add unified Recovered (H) columns to hourly_device_aggregates
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredScreenOnMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredScreenOffMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredWholeDeviceDischargeMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredScreenOnDischargeMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredScreenOffDischargeMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredAppAttributedMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredUnallocatedMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredReconciliationAdjustmentMah` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredTotalEnergyJ` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredScreenOffEnergyJ` REAL")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredWifiRxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredWifiTxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredMobileRxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredMobileTxBytes` INTEGER")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredQuality` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredConfidence` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `hourly_device_aggregates` ADD COLUMN `recoveredUpdatedAtMs` INTEGER NOT NULL DEFAULT 0")
+
+                fun tableExists(name: String): Boolean {
+                    return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", arrayOf(name)).use { c ->
+                        c.moveToFirst()
+                    }
+                }
+
+                // 3. Migrate recovered_hourly_app_screen -> hourly_app_aggregates (preserving all M columns)
+                //    Scrub foreground/session attribution for transient System UI overlays while keeping OS network bytes.
+                if (tableExists("recovered_hourly_app_screen")) {
+                    val ignoredSqlList = com.example.monitoring.InputMethodFilter
+                        .ignoredSystemOverlayPackagesSet()
+                        .joinToString(",") { "'$it'" }
+                    db.execSQL(
+                        """
+                        UPDATE `hourly_app_aggregates`
+                        SET
+                            `recoveredForegroundMs` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN 0
+                                ELSE MIN(
+                                    COALESCE((SELECT r.`totalForegroundMs` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0),
+                                    MAX(0, 3600000 - `totalForegroundMs`)
+                                )
+                            END,
+                            `recoveredOnBatteryForegroundMs` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN 0
+                                ELSE COALESCE((SELECT r.`onBatteryForegroundMs` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0)
+                            END,
+                            `recoveredChargingForegroundMs` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN 0
+                                ELSE COALESCE((SELECT r.`chargingForegroundMs` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0)
+                            END,
+                            `recoveredSessionCount` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN 0
+                                ELSE COALESCE((SELECT r.`sessionCount` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0)
+                            END,
+                            `recoveredLaunchCount` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN 0
+                                ELSE COALESCE((SELECT r.`launchCount` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0)
+                            END,
+                            `recoveredAttributedMah` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN NULL
+                                ELSE (SELECT r.`attributedMah` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`)
+                            END,
+                            `recoveredAttributedEnergyJ` = CASE
+                                WHEN `hourly_app_aggregates`.`packageName` IN ($ignoredSqlList) THEN NULL
+                                ELSE (SELECT r.`attributedEnergyJ` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`)
+                            END,
+                            `recoveredWifiRxBytes` = (SELECT r.`wifiRxBytes` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`),
+                            `recoveredWifiTxBytes` = (SELECT r.`wifiTxBytes` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`),
+                            `recoveredMobileRxBytes` = (SELECT r.`mobileRxBytes` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`),
+                            `recoveredMobileTxBytes` = (SELECT r.`mobileTxBytes` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`),
+                            `recoveredQuality` = COALESCE((SELECT r.`measurementQuality` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 'RECOVERED'),
+                            `recoveredConfidence` = COALESCE((SELECT r.`confidence` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0.0),
+                            `recoveredSourceTier` = COALESCE((SELECT r.`sourceTier` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 'RECOVERY_MODEL'),
+                            `recoveredUpdatedAtMs` = COALESCE((SELECT r.`updatedAtMs` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0),
+                            `isSealed` = MAX(`isSealed`, COALESCE((SELECT r.`isSealed` FROM `recovered_hourly_app_screen` r WHERE r.`packageName` = `hourly_app_aggregates`.`packageName` AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`), 0))
+                        WHERE EXISTS (
+                            SELECT 1 FROM `recovered_hourly_app_screen` r
+                            WHERE r.`packageName` = `hourly_app_aggregates`.`packageName`
+                              AND r.`hourStartEpoch` = `hourly_app_aggregates`.`hourStartEpoch`
+                        )
+                        """.trimIndent()
+                    )
+
+                    db.execSQL(
+                        """
+                        INSERT INTO `hourly_app_aggregates` (
+                            `packageName`, `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                            `totalForegroundMs`, `onBatteryForegroundMs`, `chargingForegroundMs`, `sessionCount`, `launchCount`,
+                            `attributedMah`, `attributedEnergyJ`, `wifiRxBytes`, `wifiTxBytes`, `mobileRxBytes`, `mobileTxBytes`,
+                            `measurementQuality`, `isSealed`, `confidence`, `sourceTier`, `updatedAtMs`,
+                            `recoveredForegroundMs`, `recoveredOnBatteryForegroundMs`, `recoveredChargingForegroundMs`,
+                            `recoveredSessionCount`, `recoveredLaunchCount`, `recoveredAttributedMah`, `recoveredAttributedEnergyJ`,
+                            `recoveredWifiRxBytes`, `recoveredWifiTxBytes`, `recoveredMobileRxBytes`, `recoveredMobileTxBytes`,
+                            `recoveredQuality`, `recoveredConfidence`, `recoveredSourceTier`, `recoveredUpdatedAtMs`
+                        )
+                        SELECT
+                            r.`packageName`, r.`hourStartEpoch`, r.`localDate`, r.`year`, r.`month`, r.`dayOfMonth`, r.`hourOfDay`,
+                            0, 0, 0, 0, 0,
+                            NULL, NULL, NULL, NULL, NULL, NULL,
+                            'RECOVERY_ONLY', r.`isSealed`, 0.0, 'RECOVERY_ONLY', r.`updatedAtMs`,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN 0 ELSE MIN(MAX(0, r.`totalForegroundMs`), 3600000) END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN 0 ELSE r.`onBatteryForegroundMs` END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN 0 ELSE r.`chargingForegroundMs` END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN 0 ELSE r.`sessionCount` END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN 0 ELSE r.`launchCount` END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN NULL ELSE r.`attributedMah` END,
+                            CASE WHEN r.`packageName` IN ($ignoredSqlList) THEN NULL ELSE r.`attributedEnergyJ` END,
+                            r.`wifiRxBytes`, r.`wifiTxBytes`, r.`mobileRxBytes`, r.`mobileTxBytes`,
+                            r.`measurementQuality`, r.`confidence`, r.`sourceTier`, r.`updatedAtMs`
+                        FROM `recovered_hourly_app_screen` r
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM `hourly_app_aggregates` m
+                            WHERE m.`packageName` = r.`packageName`
+                              AND m.`hourStartEpoch` = r.`hourStartEpoch`
+                        )
+                        AND (
+                            r.`packageName` NOT IN ($ignoredSqlList)
+                            OR r.`wifiRxBytes` IS NOT NULL
+                            OR r.`wifiTxBytes` IS NOT NULL
+                            OR r.`mobileRxBytes` IS NOT NULL
+                            OR r.`mobileTxBytes` IS NOT NULL
+                        )
+                        """.trimIndent()
+                    )
+
+                    db.execSQL("DROP TABLE IF EXISTS `recovered_hourly_app_screen`")
+                }
+
+                // 4. Migrate recovered_hourly_device_screen -> hourly_device_aggregates (preserving all M columns)
+                if (tableExists("recovered_hourly_device_screen")) {
+                    db.execSQL(
+                        """
+                        UPDATE `hourly_device_aggregates`
+                        SET
+                            `recoveredScreenOnMs` = MIN(
+                                COALESCE((SELECT r.`screenOnMs` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0),
+                                MAX(0, 3600000 - `screenOnMs`)
+                            ),
+                            `recoveredScreenOffMs` = COALESCE((SELECT r.`screenOffMs` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0),
+                            `recoveredWholeDeviceDischargeMah` = (SELECT r.`wholeDeviceDischargeMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredScreenOnDischargeMah` = (SELECT r.`screenOnDischargeMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredScreenOffDischargeMah` = (SELECT r.`screenOffDischargeMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredAppAttributedMah` = (SELECT r.`appAttributedMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredUnallocatedMah` = (SELECT r.`unallocatedMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredReconciliationAdjustmentMah` = (SELECT r.`reconciliationAdjustmentMah` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredTotalEnergyJ` = (SELECT r.`totalEnergyJ` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredScreenOffEnergyJ` = (SELECT r.`screenOffEnergyJ` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredWifiRxBytes` = (SELECT r.`wifiRxBytes` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredWifiTxBytes` = (SELECT r.`wifiTxBytes` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredMobileRxBytes` = (SELECT r.`mobileRxBytes` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredMobileTxBytes` = (SELECT r.`mobileTxBytes` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`),
+                            `recoveredQuality` = COALESCE((SELECT r.`quality` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 'RECOVERED'),
+                            `recoveredConfidence` = COALESCE((SELECT r.`confidence` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0.0),
+                            `recoveredUpdatedAtMs` = COALESCE((SELECT r.`updatedAtMs` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0),
+                            `osScreenOnMs` = MAX(`osScreenOnMs`, COALESCE((SELECT r.`osScreenOnMs` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0)),
+                            `isSealed` = MAX(`isSealed`, COALESCE((SELECT r.`isSealed` FROM `recovered_hourly_device_screen` r WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`), 0))
+                        WHERE EXISTS (
+                            SELECT 1 FROM `recovered_hourly_device_screen` r
+                            WHERE r.`hourStartEpoch` = `hourly_device_aggregates`.`hourStartEpoch`
+                        )
+                        """.trimIndent()
+                    )
+
+                    db.execSQL(
+                        """
+                        INSERT INTO `hourly_device_aggregates` (
+                            `hourStartEpoch`, `localDate`, `year`, `month`, `dayOfMonth`, `hourOfDay`,
+                            `screenOnMs`, `screenOffMs`, `wholeDeviceDischargeMah`, `screenOnDischargeMah`,
+                            `screenOffDischargeMah`, `appAttributedMah`, `unallocatedMah`, `reconciliationAdjustmentMah`,
+                            `totalEnergyJ`, `screenOffEnergyJ`, `wifiRxBytes`, `wifiTxBytes`, `mobileRxBytes`, `mobileTxBytes`,
+                            `quality`, `isSealed`, `osScreenOnMs`, `confidence`, `updatedAtMs`,
+                            `recoveredScreenOnMs`, `recoveredScreenOffMs`, `recoveredWholeDeviceDischargeMah`,
+                            `recoveredScreenOnDischargeMah`, `recoveredScreenOffDischargeMah`, `recoveredAppAttributedMah`,
+                            `recoveredUnallocatedMah`, `recoveredReconciliationAdjustmentMah`, `recoveredTotalEnergyJ`,
+                            `recoveredScreenOffEnergyJ`, `recoveredWifiRxBytes`, `recoveredWifiTxBytes`,
+                            `recoveredMobileRxBytes`, `recoveredMobileTxBytes`,
+                            `recoveredQuality`, `recoveredConfidence`, `recoveredUpdatedAtMs`
+                        )
+                        SELECT
+                            r.`hourStartEpoch`, r.`localDate`, r.`year`, r.`month`, r.`dayOfMonth`, r.`hourOfDay`,
+                            0, 0, NULL, NULL,
+                            NULL, NULL, NULL, NULL,
+                            NULL, NULL, NULL, NULL, NULL, NULL,
+                            'RECOVERY_ONLY', r.`isSealed`, r.`osScreenOnMs`, 0.0, r.`updatedAtMs`,
+                            MIN(MAX(0, r.`screenOnMs`), 3600000), r.`screenOffMs`, r.`wholeDeviceDischargeMah`,
+                            r.`screenOnDischargeMah`, r.`screenOffDischargeMah`, r.`appAttributedMah`,
+                            r.`unallocatedMah`, r.`reconciliationAdjustmentMah`, r.`totalEnergyJ`,
+                            r.`screenOffEnergyJ`, r.`wifiRxBytes`, r.`wifiTxBytes`,
+                            r.`mobileRxBytes`, r.`mobileTxBytes`,
+                            r.`quality`, r.`confidence`, r.`updatedAtMs`
+                        FROM `recovered_hourly_device_screen` r
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM `hourly_device_aggregates` m
+                            WHERE m.`hourStartEpoch` = r.`hourStartEpoch`
+                        )
+                        """.trimIndent()
+                    )
+
+                    db.execSQL("DROP TABLE IF EXISTS `recovered_hourly_device_screen`")
+                }
+            }
+        }
+
         @Volatile
         private var INSTANCE: SupremeOnDatabase? = null
 
@@ -1024,7 +1244,8 @@ abstract class SupremeOnDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10
+                    MIGRATION_9_10,
+                    MIGRATION_10_11
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

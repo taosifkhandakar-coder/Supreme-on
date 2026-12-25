@@ -126,6 +126,7 @@ fun HomeScreen(
     val recoveredDailyByDate by viewModel.recoveredDailyByDate.collectAsStateWithLifecycle()
     val estimationStatus by viewModel.estimationStatus.collectAsStateWithLifecycle()
     val estimationRunning by viewModel.estimationRunning.collectAsStateWithLifecycle()
+    val allAppDailyRecords by viewModel.allAppDailyRecords.collectAsStateWithLifecycle()
 
     var showRecoveryHelp by remember { mutableStateOf(false) }
     var showEstimatedDialog by remember { mutableStateOf(false) }
@@ -226,12 +227,50 @@ fun HomeScreen(
             }
         }
     }
+    val hiddenSysMsByDate = remember(allAppDailyRecords, settings.hideSystemAppsScreenTime) {
+        com.example.domain.SystemAppScreenTimeFilter.hiddenSystemMsByDate(
+            allAppDailyRecords,
+            settings.hideSystemAppsScreenTime
+        )
+    }
+    val todayHiddenSysMs = remember(mergedTopApps, settings.hideSystemAppsScreenTime) {
+        com.example.domain.SystemAppScreenTimeFilter.sumHiddenSystemMs(
+            mergedTopApps,
+            settings.hideSystemAppsScreenTime
+        )
+    }
+    val shownScreenOnMs = com.example.domain.SystemAppScreenTimeFilter.subtractHiddenDuration(
+        displayScreenOnMs,
+        todayHiddenSysMs
+    )
+    val shownMeasuredScreenOnMs = com.example.domain.SystemAppScreenTimeFilter.subtractHiddenDuration(
+        measuredScreenOnMs,
+        todayHiddenSysMs
+    )
+    val shownRecoveredScreenOnMs = if (screenTimeMode == ScreenTimeDisplayMode.FULL) {
+        (shownScreenOnMs - shownMeasuredScreenOnMs).coerceAtLeast(0L)
+    } else 0L
+    val shownTopApps = remember(mergedTopApps, settings.hideSystemAppsScreenTime) {
+        mergedTopApps.filter {
+            !com.example.domain.SystemAppScreenTimeFilter.shouldHideFromScreenTime(
+                it.packageName,
+                it.isSystemApp,
+                settings.hideSystemAppsScreenTime
+            )
+        }
+    }
     val dailyAvgSotMs = recent30
         .filter { it.localDate != todayStr && (it.screenOnMs > 0L || it.combinedAppForegroundMs > 0L) }
-        .map { maxOf(it.screenOnMs, it.combinedAppForegroundMs) }
+        .map { d ->
+            val rawMs = maxOf(d.screenOnMs, d.combinedAppForegroundMs)
+            com.example.domain.SystemAppScreenTimeFilter.subtractHiddenDuration(
+                rawMs,
+                hiddenSysMsByDate[d.localDate] ?: 0L
+            )
+        }
         .let { past ->
-            val withToday = if (displayScreenOnMs > 0L) past + displayScreenOnMs else past
-            if (withToday.isEmpty()) displayScreenOnMs else withToday.average().toLong()
+            val withToday = if (shownScreenOnMs > 0L) past + shownScreenOnMs else past
+            if (withToday.isEmpty()) shownScreenOnMs else withToday.average().toLong()
         }
     val todayTotalNetBytes: Long? = run {
         val w = if (network.todayWifiRxBytes != null || network.todayWifiTxBytes != null) {
@@ -587,16 +626,16 @@ fun HomeScreen(
                 val netVis = CategoryRegistry.get(netCatId)
                 HorizontalActivityRowCard(
                     label = "Screen-On Time",
-                    value = TimeAndFormatUtils.formatDurationSeconds(displayScreenOnMs),
+                    value = TimeAndFormatUtils.formatDurationSeconds(shownScreenOnMs),
                     icon = Icons.Filled.Schedule,
-                    accent = if (screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L) tc.amber else tc.cyan,
+                    accent = if (screenTimeMode == ScreenTimeDisplayMode.FULL && shownRecoveredScreenOnMs > 0L) tc.amber else tc.cyan,
                     badge = when {
-                        screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L -> "Full"
+                        screenTimeMode == ScreenTimeDisplayMode.FULL && shownRecoveredScreenOnMs > 0L -> "Full"
                         else -> "Measured"
                     },
                     modifier = Modifier.testTag("home_activity_sot")
                 )
-                if (screenTimeMode == ScreenTimeDisplayMode.FULL && displayRecoveredScreenOnMs > 0L) {
+                if (screenTimeMode == ScreenTimeDisplayMode.FULL && shownRecoveredScreenOnMs > 0L) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -604,14 +643,14 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         ProvenanceStackedBar(
-                            measuredMs = measuredScreenOnMs,
-                            recoveredMs = displayRecoveredScreenOnMs,
+                            measuredMs = shownMeasuredScreenOnMs,
+                            recoveredMs = shownRecoveredScreenOnMs,
                             mode = screenTimeMode,
-                            maxMs = displayScreenOnMs.coerceAtLeast(1L),
+                            maxMs = shownScreenOnMs.coerceAtLeast(1L),
                             heightDp = 7
                         )
                         Text(
-                            text = "Measured ${TimeAndFormatUtils.formatDurationSeconds(measuredScreenOnMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(displayRecoveredScreenOnMs)}",
+                            text = "Measured ${TimeAndFormatUtils.formatDurationSeconds(shownMeasuredScreenOnMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(shownRecoveredScreenOnMs)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = tc.textMuted
                         )
@@ -669,15 +708,15 @@ fun HomeScreen(
             )
             Spacer(Modifier.height(10.dp))
             TelemetryCard(contentPadding = PaddingValues(14.dp)) {
-                if (mergedTopApps.isEmpty()) {
+                if (shownTopApps.isEmpty()) {
                     EmptyTelemetryState(
                         icon = Icons.Filled.Apps,
                         title = "No App Sessions Recorded Today Yet",
                         subtitle = "Enable Accessibility tracking and use apps normally — Supreme ON only tracks from install time forward."
                     )
                 } else {
-                    val totalFg = mergedTopApps.sumOf { it.totalForegroundMs }.coerceAtLeast(1L)
-                    mergedTopApps.take(5).forEachIndexed { idx, app ->
+                    val totalFg = shownTopApps.sumOf { it.totalForegroundMs }.coerceAtLeast(1L)
+                    shownTopApps.take(5).forEachIndexed { idx, app ->
                         val label = app.appName ?: viewModel.getAppLabel(app.packageName)
                         val share = (app.totalForegroundMs.toFloat() / totalFg.toFloat()).coerceIn(0f, 1f)
                         Row(
@@ -732,7 +771,7 @@ fun HomeScreen(
                             }
                             Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = tc.textMuted, modifier = Modifier.size(18.dp))
                         }
-                        if (idx < minOf(4, mergedTopApps.lastIndex)) {
+                        if (idx < minOf(4, shownTopApps.lastIndex)) {
                             HorizontalDivider(color = tc.cardBorder.copy(alpha = 0.45f))
                         }
                     }

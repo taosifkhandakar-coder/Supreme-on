@@ -497,9 +497,10 @@ class ScreenTimeRecoveryAndProvenanceTest {
         assertEquals(77L, expanded.appRowsToUpsert.single().id)
         assertEquals(3, expanded.appRowsToUpsert.single().sessionCount)
 
-        // Case 2: New measured data later covers 50m of the hour -> recovered shrinks from 15m to 10m (50+10<=60)
+        // Case 2a: New measured data later covers 50m WITHOUT interval proof while OS ceiling is only 15m ->
+        // conservative duration-only fallback max(50m, 15m) = 50m, so recovered drops to 0 (NEVER adds 50+10=60!).
         val emptyFresh = RecoveryComputationOutput(emptyList(), emptyList(), emptySet(), emptySet(), 0L, 0L)
-        val shrunk = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
+        val shrunkDurationOnly = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
             fresh = emptyFresh,
             existingApps = listOf(existingApp),
             existingDevices = listOf(existingDev),
@@ -509,11 +510,36 @@ class ScreenTimeRecoveryAndProvenanceTest {
             sawDeviceScreenEvents = true,
             nowMs = h15 + 7_200_000L
         )
-        assertEquals(77L, shrunk.appRowsToUpsert.single().id)
-        assertEquals(10 * 60_000L, shrunk.appRowsToUpsert.single().totalForegroundMs)
-        assertEquals(10 * 60_000L, shrunk.deviceRowsToUpsert.single().screenOnMs)
-        assertEquals(0L, shrunk.newlyAddedAppMs)
-        assertEquals(0L, shrunk.newlyAddedDeviceScreenOnMs)
+        assertEquals(listOf(77L), shrunkDurationOnly.appIdsToDelete)
+        assertTrue(shrunkDurationOnly.appRowsToUpsert.isEmpty())
+        assertEquals(0L, shrunkDurationOnly.deviceRowsToUpsert.single().screenOnMs)
+        assertEquals(15 * 60_000L, shrunkDurationOnly.deviceRowsToUpsert.single().osScreenOnMs)
+        assertEquals(0L, shrunkDurationOnly.newlyAddedAppMs)
+        assertEquals(0L, shrunkDurationOnly.newlyAddedDeviceScreenOnMs)
+
+        // Case 2b: When interval proof exists (measured [0..50m], recovered [45..60m]), overlap [45..50m] is
+        // subtracted and recovered shrinks cleanly from 15m to 10m [50..60m] (total = 60m, zero double-counting).
+        val measuredSpan50 = listOf(TimeSpan(h15, h15 + 50 * 60_000L))
+        val recSpan15 = listOf(TimeSpan(h15 + 45 * 60_000L, h15 + 60 * 60_000L))
+        val shrunkWithSpans = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
+            fresh = emptyFresh,
+            existingApps = listOf(existingApp),
+            existingDevices = listOf(existingDev),
+            measuredAppHours = mapOf(h15 to 50 * 60_000L),
+            measuredDeviceScreenOnHours = mapOf(h15 to 50 * 60_000L),
+            measuredDeviceScreenOffHours = emptyMap(),
+            sawDeviceScreenEvents = true,
+            nowMs = h15 + 7_200_000L,
+            existingAppSpans = mapOf((existingApp.packageName to h15) to recSpan15),
+            existingScreenOnSpans = mapOf(h15 to recSpan15),
+            measuredAppSpansByHour = mapOf(h15 to measuredSpan50),
+            measuredScreenOnSpansByHour = mapOf(h15 to measuredSpan50)
+        )
+        assertEquals(77L, shrunkWithSpans.appRowsToUpsert.single().id)
+        assertEquals(10 * 60_000L, shrunkWithSpans.appRowsToUpsert.single().totalForegroundMs)
+        assertEquals(10 * 60_000L, shrunkWithSpans.deviceRowsToUpsert.single().screenOnMs)
+        assertEquals(0L, shrunkWithSpans.newlyAddedAppMs)
+        assertEquals(0L, shrunkWithSpans.newlyAddedDeviceScreenOnMs)
 
         // Case 3: New measured data covers all 60m -> recovered app row deleted, device screenOnMs drops to 0 (keeps osScreenOnMs)
         val fullyMeasured = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(

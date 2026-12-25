@@ -589,6 +589,100 @@ object CumulativeCurveEngine {
 
         val devTotal = runDevM + runDevR
         val appTotal = appPts.last().cumulativeValue
+
+        // Build aligned previous-period dashed grey ghost curve for device total
+        val prevStart = window.previousStartDate
+        val prevEnd = window.previousEndDate
+        var devGhostPts: List<CumulativeCurvePoint> = emptyList()
+        var devPrevTotal: Double? = null
+        if (prevStart != null && prevEnd != null && prevStart <= prevEnd) {
+            val prevDevInRange = deviceHourly.filter { it.localDate in prevStart..prevEnd }
+            val prevRecDevInRange = if (metric == AppCumulativeMetric.SCREEN_TIME && displayMode == ScreenTimeDisplayMode.FULL) {
+                recoveredDeviceHourly.filter { it.localDate in prevStart..prevEnd }
+            } else emptyList()
+            val hasPrevDev = prevDevInRange.isNotEmpty() || prevRecDevInRange.isNotEmpty()
+            if (hasPrevDev) {
+                val pStartMs = TimeAndFormatUtils.parseLocalDateStartMs(prevStart, tz)
+                val pEndMs = maxOf(pStartMs + 60_000L, TimeAndFormatUtils.parseLocalDateEndMs(prevEnd, tz))
+                val origSpan = (pEndMs - pStartMs).coerceAtLeast(1L)
+                val targetSpan = (endMs - startMs).coerceAtLeast(1L)
+                fun mapPrevTs(ts: Long): Long {
+                    val frac = ((ts - pStartMs).toDouble() / origSpan.toDouble()).coerceIn(0.0, 1.0)
+                    return startMs + (frac * targetSpan).toLong()
+                }
+                val rawPrevBuckets = sortedMapOf<Long, Triple<Double, Double, String>>()
+                if (isHourly) {
+                    prevDevInRange.forEach { h ->
+                        val v = deviceValue(h)
+                        val cur = rawPrevBuckets[h.hourStartEpoch] ?: Triple(0.0, 0.0, fmtHour.format(Date(h.hourStartEpoch)))
+                        rawPrevBuckets[h.hourStartEpoch] = Triple(cur.first + v, cur.second, cur.third)
+                    }
+                    prevRecDevInRange.forEach { r ->
+                        val v = r.screenOnMs.coerceAtLeast(0L).toDouble()
+                        val cur = rawPrevBuckets[r.hourStartEpoch] ?: Triple(0.0, 0.0, fmtHour.format(Date(r.hourStartEpoch)))
+                        rawPrevBuckets[r.hourStartEpoch] = Triple(cur.first, cur.second + v, cur.third)
+                    }
+                } else {
+                    val pDates = WeeklyCalendarUtils.datesInInclusiveRange(prevStart, prevEnd, tz)
+                    val pdByDate = prevDevInRange.groupBy { it.localDate }
+                    val prdByDate = prevRecDevInRange.groupBy { it.localDate }
+                    for (d in pDates) {
+                        val dMs = TimeAndFormatUtils.parseLocalDateStartMs(d, tz) + 43_200_000L
+                        val mv = pdByDate[d].orEmpty().sumOf { deviceValue(it) }
+                        val rv = prdByDate[d].orEmpty().sumOf { it.screenOnMs.coerceAtLeast(0L).toDouble() }
+                        rawPrevBuckets[dMs] = Triple(mv, rv, fmtDay.format(Date(dMs)))
+                    }
+                }
+                val gpRaw = ArrayList<CumulativeCurvePoint>(rawPrevBuckets.size + 2)
+                gpRaw.add(
+                    CumulativeCurvePoint(
+                        timestampMs = startMs,
+                        cumulativeValue = 0.0,
+                        measuredCumulativeValue = 0.0,
+                        recoveredCumulativeValue = 0.0,
+                        bucketDelta = 0.0,
+                        label = if (isHourly) fmtHour.format(Date(pStartMs)) else fmtDay.format(Date(pStartMs))
+                    )
+                )
+                var pRunM = 0.0
+                var pRunR = 0.0
+                for ((ts, triple) in rawPrevBuckets) {
+                    pRunM += triple.first.coerceAtLeast(0.0)
+                    pRunR += triple.second.coerceAtLeast(0.0)
+                    val mapped = maxOf(gpRaw.last().timestampMs, mapPrevTs(ts.coerceIn(pStartMs, pEndMs)))
+                    gpRaw.add(
+                        CumulativeCurvePoint(
+                            timestampMs = mapped,
+                            cumulativeValue = pRunM + pRunR,
+                            measuredCumulativeValue = pRunM,
+                            recoveredCumulativeValue = pRunR,
+                            bucketDelta = (triple.first + triple.second).coerceAtLeast(0.0),
+                            label = triple.third
+                        )
+                    )
+                }
+                if (gpRaw.last().timestampMs < endMs) {
+                    gpRaw.add(
+                        CumulativeCurvePoint(
+                            timestampMs = endMs,
+                            cumulativeValue = pRunM + pRunR,
+                            measuredCumulativeValue = pRunM,
+                            recoveredCumulativeValue = pRunR,
+                            bucketDelta = 0.0,
+                            label = if (isHourly) fmtHour.format(Date(pEndMs)) else fmtDay.format(Date(pEndMs))
+                        )
+                    )
+                }
+                devPrevTotal = pRunM + pRunR
+                if (devPrevTotal > 0.0 || gpRaw.size >= 2) {
+                    devGhostPts = downsampleCurvePoints(gpRaw, 120)
+                }
+            }
+        }
+        val devDeltaPct = if (devPrevTotal != null && devPrevTotal > 0.0) {
+            ((devTotal - devPrevTotal) / devPrevTotal) * 100.0
+        } else null
+
         val emptyMsg = when {
             devTotal > 0.0 -> null
             metric == AppCumulativeMetric.DATA_USED && transport != CumulativeTransportFilter.ALL ->
@@ -599,11 +693,14 @@ object CumulativeCurveEngine {
         }
         val devSeries = CumulativeCurveSeries(
             points = downsampleCurvePoints(devPts, 120),
+            ghostPoints = devGhostPts,
             startMs = startMs,
             endMs = endMs,
             totalValue = devTotal,
             measuredTotalValue = runDevM,
             recoveredTotalValue = runDevR,
+            previousTotalValue = devPrevTotal,
+            deltaPct = devDeltaPct,
             isHourly = isHourly,
             hasData = devTotal > 0.0,
             emptyMessage = emptyMsg

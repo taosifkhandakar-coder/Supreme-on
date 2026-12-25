@@ -170,6 +170,7 @@ object SettingsBackupCodec {
         put("rankingMultiplierE", settings.rankingMultiplierE)
         put("rankingActiveProfileId", settings.rankingActiveProfileId)
         put("rankingProfilesJson", settings.rankingProfilesJson)
+        put("rankingMinOnBatteryMinutes", settings.rankingMinOnBatteryMinutes.coerceIn(0, 120))
 
         // Alerts
         put("alertExcessiveScreenTimeMin", settings.alertExcessiveScreenTimeMin)
@@ -185,6 +186,7 @@ object SettingsBackupCodec {
         // Screen-time display & recovery preferences
         put("screenTimeDisplayMode", settings.screenTimeDisplayMode)
         put("includePreInstallHistory", settings.includePreInstallHistory)
+        put("hideSystemAppsScreenTime", settings.hideSystemAppsScreenTime)
         put("lastRecoveryEpochMs", settings.lastRecoveryEpochMs)
         put("lastRecoverySummary", settings.lastRecoverySummary)
         put("lastRecoveryEarliestEventMs", settings.lastRecoveryEarliestEventMs)
@@ -461,6 +463,7 @@ object SettingsBackupCodec {
             rankingMultiplierE = doubleOr("rankingMultiplierE", current.rankingMultiplierE, 0.0),
             rankingActiveProfileId = strOr("rankingActiveProfileId", current.rankingActiveProfileId).trim(),
             rankingProfilesJson = strOr("rankingProfilesJson", current.rankingProfilesJson),
+            rankingMinOnBatteryMinutes = intOr("rankingMinOnBatteryMinutes", current.rankingMinOnBatteryMinutes, 0, 120),
 
             alertExcessiveScreenTimeMin = intOr("alertExcessiveScreenTimeMin", current.alertExcessiveScreenTimeMin, 1, 1440),
             alertHighAppUsageMin = intOr("alertHighAppUsageMin", current.alertHighAppUsageMin, 1, 1440),
@@ -474,6 +477,7 @@ object SettingsBackupCodec {
 
             screenTimeDisplayMode = displayMode,
             includePreInstallHistory = boolOr("includePreInstallHistory", current.includePreInstallHistory),
+            hideSystemAppsScreenTime = boolOr("hideSystemAppsScreenTime", current.hideSystemAppsScreenTime),
             lastRecoveryEpochMs = maxOf(current.lastRecoveryEpochMs, longOr("lastRecoveryEpochMs", current.lastRecoveryEpochMs, 0L)),
             lastRecoverySummary = strOr("lastRecoverySummary", current.lastRecoverySummary).ifBlank { current.lastRecoverySummary },
             lastRecoveryEarliestEventMs = listOf(

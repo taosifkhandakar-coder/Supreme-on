@@ -30,16 +30,23 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Leaderboard
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.AppCategoryRankId
 import com.example.domain.CategoryRankedAppEntry
 import com.example.domain.RankingPeriod
+import com.example.domain.TimeAndFormatUtils
 import com.example.domain.TimeFilterState
 import com.example.domain.fromRankingPeriod
 import com.example.domain.toRankingPeriod
@@ -122,11 +130,22 @@ fun CategoryLeaderboardScreen(
         lastScrolledCat = selectedCategory
     }
 
+    val appSettings by viewModel.settings.collectAsStateWithLifecycle()
     val snapshot by remember(selectedCategory, selectedPeriod) {
         viewModel.observeCategoryLeaderboard(selectedCategory, selectedPeriod)
     }.collectAsStateWithLifecycle(initialValue = null)
 
+    var showMinRankDialog by rememberSaveable { mutableStateOf(false) }
+    val minRankMinutes = remember(snapshot?.minOnBatteryForegroundMs, appSettings.rankingMinOnBatteryMinutes) {
+        val ms = snapshot?.minOnBatteryForegroundMs
+        if (ms != null) (ms / 60_000L).toInt().coerceIn(0, 120)
+        else appSettings.rankingMinOnBatteryMinutes.coerceIn(0, 120)
+    }
+    val minRankLabel = if (minRankMinutes == 0) "No min" else "${minRankMinutes}m"
+
     val allApps = snapshot?.apps.orEmpty()
+    val rankedCount = snapshot?.rankedCount ?: allApps.count { it.isRanked }
+    val unrankedCount = snapshot?.unrankedCount ?: allApps.count { !it.isRanked }
     val filteredApps = remember(allApps, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) allApps
@@ -135,6 +154,8 @@ fun CategoryLeaderboardScreen(
                 it.packageName.lowercase(Locale.ROOT).contains(q)
         }
     }
+    val filteredRanked = remember(filteredApps) { filteredApps.filter { it.isRanked && it.rank != null } }
+    val filteredUnranked = remember(filteredApps) { filteredApps.filter { !it.isRanked || it.rank == null } }
 
     LazyColumn(
         state = listState,
@@ -179,7 +200,7 @@ fun CategoryLeaderboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     QualityTag(
-                        text = "${allApps.size} ranked",
+                        text = if (unrankedCount > 0) "$rankedCount ranked • $unrankedCount unranked" else "$rankedCount ranked",
                         accent = accent
                     )
                     GlobalLegendInfoButton()
@@ -248,11 +269,47 @@ fun CategoryLeaderboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "All Ranked Apps • ${selectedPeriod.label}",
+                            text = if (minRankMinutes == 0) {
+                                "All Apps Ranked • ${selectedPeriod.label}"
+                            } else {
+                                "≥$minRankLabel On-Battery to Rank • ${selectedPeriod.label}"
+                            },
                             style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 6.dp)
                         )
-                        QualityTag(text = selectedPeriod.shortLabel, accent = tc.cyan)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(50))
+                                    .background(tc.emerald.copy(alpha = 0.14f))
+                                    .border(0.8.dp, tc.emerald.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                    .clickable { showMinRankDialog = true }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("cat_lb_min_threshold_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Tune,
+                                    contentDescription = "Set minimum time to be ranked",
+                                    tint = tc.emerald,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (minRankMinutes == 0) "Min: Off" else "Min: $minRankLabel",
+                                    style = MonoValueSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                    color = tc.emerald
+                                )
+                            }
+                            QualityTag(text = selectedPeriod.shortLabel, accent = tc.cyan)
+                        }
                     }
                     StandardTimeFilterBar(
                         state = selectedTimeFilter,
@@ -277,20 +334,31 @@ fun CategoryLeaderboardScreen(
 
         if (allApps.isNotEmpty()) {
             item(key = "cat_lb_overview") {
-                val top = allApps.first()
+                val topRanked = allApps.firstOrNull { it.isRanked && it.rank != null }
                 val origin = originPackageName?.let { pkg -> allApps.firstOrNull { it.packageName == pkg } }
                 val totalLabel = snapshot?.formattedTotalValue ?: "Rate metric"
                 val thirdCell = if (origin != null) {
-                    UsagePipeCell(
-                        icon = Icons.Filled.Leaderboard,
-                        contentDescription = "Origin app rank",
-                        primaryText = "#${origin.rank}/${allApps.size}",
-                        secondaryText = origin.sharePct?.let {
-                            String.format(Locale.US, "%.1f%% share", it)
-                        } ?: origin.formattedValue,
-                        accent = tc.emerald,
-                        highlighted = origin.rank <= 3
-                    )
+                    if (origin.isRanked && origin.rank != null) {
+                        UsagePipeCell(
+                            icon = Icons.Filled.Leaderboard,
+                            contentDescription = "Origin app rank",
+                            primaryText = "#${origin.rank}/$rankedCount",
+                            secondaryText = origin.sharePct?.let {
+                                String.format(Locale.US, "%.1f%% share", it)
+                            } ?: origin.formattedValue,
+                            accent = tc.emerald,
+                            highlighted = origin.rank <= 3
+                        )
+                    } else {
+                        UsagePipeCell(
+                            icon = Icons.Filled.Leaderboard,
+                            contentDescription = "Origin app unranked",
+                            primaryText = "Unranked",
+                            secondaryText = "<$minRankLabel on battery",
+                            accent = tc.textMuted,
+                            highlighted = false
+                        )
+                    }
                 } else {
                     UsagePipeCell(
                         icon = categoryIcon(selectedCategory),
@@ -306,17 +374,18 @@ fun CategoryLeaderboardScreen(
                         listOf(
                             UsagePipeCell(
                                 icon = Icons.Filled.Apps,
-                                contentDescription = "Ranked apps count",
-                                primaryText = "${allApps.size} apps",
-                                secondaryText = selectedPeriod.shortLabel,
+                                contentDescription = "Ranked and unranked apps count",
+                                primaryText = "$rankedCount ranked",
+                                secondaryText = if (unrankedCount > 0) "$unrankedCount unranked" else selectedPeriod.shortLabel,
                                 accent = tc.cyan
                             ),
                             UsagePipeCell(
                                 icon = Icons.Filled.EmojiEvents,
                                 contentDescription = "Rank 1 leader",
-                                primaryText = top.formattedValue,
-                                secondaryText = "#1 ${top.appName}",
-                                accent = tc.amber
+                                primaryText = topRanked?.formattedValue ?: "—",
+                                secondaryText = topRanked?.let { "#1 ${it.appName}" } ?: if (minRankMinutes == 0) "No app yet" else "No app ≥$minRankLabel yet",
+                                accent = if (topRanked != null) tc.amber else tc.textMuted,
+                                available = topRanked != null
                             ),
                             thirdCell
                         )
@@ -351,18 +420,134 @@ fun CategoryLeaderboardScreen(
             }
         } else {
             items(
-                items = filteredApps,
+                items = filteredRanked,
                 key = { entry -> "cat_lb_${selectedCategory.name}_${selectedPeriod.name}_${entry.packageName}" }
             ) { entry ->
                 CategoryLeaderboardAppRow(
                     entry = entry,
                     accent = accent,
                     isOriginApp = entry.packageName == originPackageName,
+                    minRankLabel = minRankLabel,
                     iconDrawable = remember(entry.packageName) { viewModel.getAppIcon(entry.packageName) },
                     onClick = { onOpenAppDetail(entry.packageName) }
                 )
             }
+            if (filteredUnranked.isNotEmpty()) {
+                item(key = "cat_lb_unranked_header") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = if (filteredRanked.isNotEmpty()) 6.dp else 0.dp, start = 2.dp, end = 2.dp)
+                            .testTag("cat_lb_unranked_header"),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Unranked (${filteredUnranked.size})",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = tc.textMuted
+                            )
+                            QualityTag(text = "<$minRankLabel on battery", accent = tc.textMuted)
+                        }
+                        Text(
+                            text = "Under $minRankMinutes min foreground on battery • Listed highest to lowest",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tc.textMuted.copy(alpha = 0.85f)
+                        )
+                    }
+                }
+                items(
+                    items = filteredUnranked,
+                    key = { entry -> "cat_lb_unranked_${selectedCategory.name}_${selectedPeriod.name}_${entry.packageName}" }
+                ) { entry ->
+                    CategoryLeaderboardAppRow(
+                        entry = entry,
+                        accent = accent,
+                        isOriginApp = entry.packageName == originPackageName,
+                        minRankLabel = minRankLabel,
+                        iconDrawable = remember(entry.packageName) { viewModel.getAppIcon(entry.packageName) },
+                        onClick = { onOpenAppDetail(entry.packageName) }
+                    )
+                }
+            }
         }
+    }
+
+    if (showMinRankDialog) {
+        var draftMin by remember(minRankMinutes) { mutableIntStateOf(minRankMinutes.coerceIn(0, 60)) }
+        AlertDialog(
+            onDismissRequest = { showMinRankDialog = false },
+            title = { Text("Minimum Time to Rank") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (draftMin == 0) {
+                            "No minimum: every active app is ranked immediately."
+                        } else {
+                            "Apps must accumulate at least ${draftMin}m of foreground time on battery to join rankings."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textMuted
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0, 5, 10, 15, 30).forEach { preset ->
+                            FilterChip(
+                                selected = draftMin == preset,
+                                onClick = { draftMin = preset },
+                                label = { Text(if (preset == 0) "Off" else "${preset}m") },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("cat_lb_min_preset_$preset")
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Threshold", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = if (draftMin == 0) "No min" else "${draftMin} min",
+                            style = MonoValueSmall.copy(fontWeight = FontWeight.Bold),
+                            color = tc.emerald
+                        )
+                    }
+                    Slider(
+                        value = draftMin.toFloat(),
+                        onValueChange = { draftMin = it.toInt().coerceIn(0, 60) },
+                        valueRange = 0f..60f,
+                        steps = 59,
+                        modifier = Modifier.testTag("cat_lb_min_slider")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.setRankingMinOnBatteryMinutes(draftMin)
+                        showMinRankDialog = false
+                    },
+                    modifier = Modifier.testTag("cat_lb_min_save_btn")
+                ) {
+                    Text("Apply")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMinRankDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -371,27 +556,35 @@ private fun CategoryLeaderboardAppRow(
     entry: CategoryRankedAppEntry,
     accent: Color,
     isOriginApp: Boolean,
+    minRankLabel: String,
     iconDrawable: android.graphics.drawable.Drawable?,
     onClick: () -> Unit
 ) {
     val tc = LocalTelemetryColors.current
-    val rankColor = when (entry.rank) {
-        1 -> tc.amber
-        2 -> tc.cyan
-        3 -> tc.emerald
+    val isQualifiedRank = entry.isRanked && entry.rank != null
+    val isTopThree = isQualifiedRank && entry.rank <= 3
+    val rankColor = when {
+        !isQualifiedRank -> tc.textMuted
+        entry.rank == 1 -> tc.amber
+        entry.rank == 2 -> tc.cyan
+        entry.rank == 3 -> tc.emerald
         else -> tc.textMuted
     }
     val cardBorder = when {
         isOriginApp -> tc.emerald.copy(alpha = 0.65f)
-        entry.rank <= 3 -> rankColor.copy(alpha = 0.42f)
+        isTopThree -> rankColor.copy(alpha = 0.42f)
+        !isQualifiedRank -> tc.cardBorder.copy(alpha = 0.55f)
         else -> tc.cardBorder.copy(alpha = 0.85f)
     }
+    val rowAccent = if (isQualifiedRank) accent else tc.textMuted
 
     TelemetryCard(
         onClick = onClick,
         borderColor = cardBorder,
         contentPadding = PaddingValues(13.dp),
-        modifier = Modifier.testTag("cat_lb_app_${entry.rank}")
+        modifier = Modifier.testTag(
+            if (isQualifiedRank) "cat_lb_app_${entry.rank}" else "cat_lb_unranked_${entry.packageName}"
+        )
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -401,15 +594,19 @@ private fun CategoryLeaderboardAppRow(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .background(rankColor.copy(alpha = if (entry.rank <= 3) 0.20f else 0.12f))
-                    .border(0.8.dp, rankColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .background(rankColor.copy(alpha = if (isTopThree) 0.20f else 0.10f))
+                    .border(0.8.dp, rankColor.copy(alpha = if (isQualifiedRank) 0.45f else 0.28f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 8.dp, vertical = 5.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "#${entry.rank}",
+                    text = if (isQualifiedRank) "#${entry.rank}" else "—",
                     style = MonoValueSmall.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp),
-                    color = if (entry.rank <= 3) rankColor else MaterialTheme.colorScheme.onSurface
+                    color = when {
+                        isTopThree -> rankColor
+                        isQualifiedRank -> MaterialTheme.colorScheme.onSurface
+                        else -> tc.textMuted
+                    }
                 )
             }
 
@@ -427,19 +624,25 @@ private fun CategoryLeaderboardAppRow(
                     Text(
                         text = entry.appName,
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = if (isQualifiedRank) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     if (isOriginApp) {
                         QualityTag(text = "SELECTED", accent = tc.emerald)
+                    } else if (!isQualifiedRank) {
+                        QualityTag(text = "UNRANKED", accent = tc.textMuted)
                     } else if (entry.isSystemApp) {
                         QualityTag(text = "SYS", accent = tc.textMuted)
                     }
                 }
                 Text(
-                    text = entry.packageName,
+                    text = if (isQualifiedRank) {
+                        entry.packageName
+                    } else {
+                        "${TimeAndFormatUtils.formatDurationSeconds(entry.onBatteryForegroundMs)} / $minRankLabel on battery"
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                     color = tc.textMuted,
                     maxLines = 1,
@@ -454,7 +657,7 @@ private fun CategoryLeaderboardAppRow(
                 Text(
                     text = entry.formattedValue,
                     style = MonoValueSmall.copy(fontWeight = FontWeight.Bold, fontSize = 14.sp),
-                    color = accent,
+                    color = rowAccent,
                     maxLines = 1,
                     softWrap = false
                 )
@@ -462,14 +665,14 @@ private fun CategoryLeaderboardAppRow(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(accent.copy(alpha = 0.15f))
-                            .border(0.7.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                            .background(rowAccent.copy(alpha = 0.15f))
+                            .border(0.7.dp, rowAccent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
                             .padding(horizontal = 6.dp, vertical = 1.5.dp)
                     ) {
                         Text(
                             text = String.format(Locale.US, "%.1f%% share", pct),
                             style = MonoValueSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
-                            color = accent,
+                            color = rowAccent,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -489,7 +692,7 @@ private fun CategoryLeaderboardAppRow(
             Spacer(Modifier.height(8.dp))
             BatteryProgressBar(
                 fraction = entry.relativeFraction.coerceIn(0.03f, 1f),
-                accent = accent,
+                accent = rowAccent,
                 heightDp = 5
             )
         }

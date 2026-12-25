@@ -108,7 +108,7 @@ class RestoreAndCoverageSyncTest {
         val cutoff = localHourEpoch(2026, 12, 12, 0)
         settingsStore.advanceSealedUntil(cutoff)
 
-        // Sealed hour has recovered 40m + restored measured 40m -> MUST remain untouched
+        // Sealed hour has recovered 40m + restored measured 40m -> seeded unsealed then sealed via DAO
         db.usageDao().upsertHourlyDeviceAggregate(
             HourlyDeviceAggregateEntity(
                 hourStartEpoch = sealedHour, localDate = sealedDate,
@@ -118,7 +118,7 @@ class RestoreAndCoverageSyncTest {
                 appAttributedMah = 40.0, unallocatedMah = 0.0, reconciliationAdjustmentMah = null,
                 totalEnergyJ = 550.0, screenOffEnergyJ = null,
                 wifiRxBytes = null, wifiTxBytes = null, mobileRxBytes = null, mobileTxBytes = null,
-                quality = MeasurementQuality.MEASURED, isSealed = true
+                quality = MeasurementQuality.MEASURED, isSealed = false
             )
         )
         db.recoveredScreenDao().upsertRecoveredHourlyDevice(
@@ -126,7 +126,7 @@ class RestoreAndCoverageSyncTest {
                 hourStartEpoch = sealedHour, localDate = sealedDate,
                 year = 2026, month = 12, dayOfMonth = 10, hourOfDay = 10,
                 screenOnMs = 40 * 60_000L, screenOffMs = 0L, osScreenOnMs = 40 * 60_000L,
-                isSealed = true
+                isSealed = false
             )
         )
         db.recoveredScreenDao().upsertRecoveredHourlyApp(
@@ -134,9 +134,11 @@ class RestoreAndCoverageSyncTest {
                 packageName = "com.openai.chatgpt", hourStartEpoch = sealedHour, localDate = sealedDate,
                 year = 2026, month = 12, dayOfMonth = 10, hourOfDay = 10,
                 totalForegroundMs = 40 * 60_000L, sessionCount = 1,
-                isSealed = true
+                isSealed = false
             )
         )
+        db.usageDao().sealMeasuredHourlyDevicesBefore(cutoff, cutoff)
+        db.usageDao().sealMeasuredHourlyAppsBefore(cutoff, cutoff)
 
         // Unsealed hour: app initially recovered full 50m [0m..50m]; backup restores measured [0m..40m]
         val recSpan = TimeIntervalUtils.mergeEncodedHourOffsets(openHour, "", listOf(TimeSpan(openHour, openHour + 50 * 60_000L)))

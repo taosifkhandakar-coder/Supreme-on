@@ -225,6 +225,9 @@ object InputMethodFilter {
         "transsion.xoslauncher"
     )
 
+    const val UNATTRIBUTED_SCREEN_ON_PACKAGE = "system.unknown"
+    const val UNATTRIBUTED_SCREEN_ON_LABEL = "System / Unknown"
+
     /**
      * Packages that represent transient Android system chrome (status bar, nav bar,
      * notification shade, volume overlay, permission popups) or headless system daemons
@@ -234,6 +237,22 @@ object InputMethodFilter {
         if (packageName.isNullOrBlank()) return true
         return packageName.trim() in ignoredSystemOverlayPackages
     }
+
+    /**
+     * True when a package must NEVER be credited with recovered or aggregated foreground
+     * screen time or sessions (transient System UI overlays and headless daemons).
+     * Legitimate launchers (e.g. `com.miui.home`) and the explicit [UNATTRIBUTED_SCREEN_ON_PACKAGE]
+     * category return false. Network bytes for these packages are NOT discarded.
+     */
+    fun isInvalidRecoveredForegroundPackage(packageName: String?): Boolean {
+        if (packageName.isNullOrBlank()) return true
+        val pkg = packageName.trim()
+        if (pkg == UNATTRIBUTED_SCREEN_ON_PACKAGE) return false
+        if (matchesLauncherHeuristic(pkg)) return false
+        return pkg in ignoredSystemOverlayPackages
+    }
+
+    fun ignoredSystemOverlayPackagesSet(): Set<String> = ignoredSystemOverlayPackages
 
     fun isTransientOverlayClassName(className: String?): Boolean {
         if (className.isNullOrBlank()) return false

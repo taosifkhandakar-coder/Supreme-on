@@ -344,6 +344,18 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
     private val _estimationRunning = MutableStateFlow(false)
     val estimationRunning: StateFlow<Boolean> = _estimationRunning.asStateFlow()
 
+    private val _repairRunning = MutableStateFlow(false)
+    val repairRunning: StateFlow<Boolean> = _repairRunning.asStateFlow()
+
+    private val _lastRepairSummary = MutableStateFlow<String?>(null)
+    val lastRepairSummary: StateFlow<String?> = _lastRepairSummary.asStateFlow()
+
+    private val _sealStatus = MutableStateFlow<com.example.domain.SealStatusSnapshot?>(null)
+    val sealStatus: StateFlow<com.example.domain.SealStatusSnapshot?> = _sealStatus.asStateFlow()
+
+    private val _sealingRunning = MutableStateFlow(false)
+    val sealingRunning: StateFlow<Boolean> = _sealingRunning.asStateFlow()
+
     val recentOperationReports: StateFlow<List<OperationReportEntity>> =
         container.estimationRepository.observeRecentReports(50)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -367,7 +379,8 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
             todayCountersFlow = todayCounters,
             refreshTickFlow = refreshTick,
             recoveredDailyFlow = recoveredDailyRows,
-            displayModeFlow = screenTimeDisplayMode
+            displayModeFlow = screenTimeDisplayMode,
+            effectiveUsageRepository = container.effectiveUsageRepository
         )
     }
 
@@ -557,28 +570,28 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
         _hourlyProfileDate,
         _refreshTick
     ) { d, _ -> d }
-        .flatMapLatest { d -> db.usageDao().observeHourlyAppTotalsForDate(d) }
+        .flatMapLatest { d -> container.effectiveUsageRepository.observeHourlyAppTotalsForDate(d) }
         .gateDbByAutoRefresh(emptyList(), allowNextOnFilterChange = _hourlyProfileDate)
 
     val historicalHourlyAverages: StateFlow<List<HourAverageRow>> = combine(
         _hourlyProfileDate,
         _refreshTick
     ) { d, _ -> d }
-        .flatMapLatest { d -> db.usageDao().observeHistoricalHourlyAverages(d) }
+        .flatMapLatest { d -> container.effectiveUsageRepository.observeHistoricalHourlyAverages(d) }
         .gateDbByAutoRefresh(emptyList(), allowNextOnFilterChange = _hourlyProfileDate)
 
     // Improve 1 (24H) Part One: Long-term 24-Hour Usage Profile across entire tracking period
     // Independent of Part Two's selected timeline date/range!
     private val allHourlyDeviceScreenFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllHourlyDeviceScreenTime() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllHourlyDeviceScreenTime() }
         .gateDbByAutoRefresh(emptyList())
 
     private val allHourlyAppTotalsFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllHourlyAppTotals() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllHourlyAppTotals() }
         .gateDbByAutoRefresh(emptyList())
 
     private val allDailyDatesScreenFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllDailyDatesAndScreenTime() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllDailyDatesAndScreenTime() }
         .gateDbByAutoRefresh(emptyList())
 
     val allAppDailyRecords: StateFlow<List<AppDailyRecordRow>> = _refreshTick
@@ -611,15 +624,15 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
 
     // Improve 1 (24H) Part Two: Total Hourly Timeline for any selected single date or date range
     private val timelineDeviceInRangeFlow = combine(_timelineDateRange, _refreshTick) { r, _ -> r }
-        .flatMapLatest { (s, e) -> db.usageDao().observeHourlyDeviceScreenInRange(s, e) }
+        .flatMapLatest { (s, e) -> container.effectiveUsageRepository.observeHourlyDeviceScreenInRange(s, e) }
         .gateDbByAutoRefresh(emptyList(), allowNextOnFilterChange = _timelineDateRange)
 
     private val timelineAppsInRangeFlow = combine(_timelineDateRange, _refreshTick) { r, _ -> r }
-        .flatMapLatest { (s, e) -> db.usageDao().observeHourlyAppsInRange(s, e) }
+        .flatMapLatest { (s, e) -> container.effectiveUsageRepository.observeHourlyAppsInRange(s, e) }
         .gateDbByAutoRefresh(emptyList(), allowNextOnFilterChange = _timelineDateRange)
 
     private val timelineDailyInRangeFlow = combine(_timelineDateRange, _refreshTick) { r, _ -> r }
-        .flatMapLatest { (s, e) -> db.usageDao().observeDailyDatesAndScreenInRange(s, e) }
+        .flatMapLatest { (s, e) -> container.effectiveUsageRepository.observeDailyDatesAndScreenInRange(s, e) }
         .gateDbByAutoRefresh(emptyList(), allowNextOnFilterChange = _timelineDateRange)
 
     private val timelineDbBundleFlow = combine(
@@ -661,19 +674,19 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
 
     // Dynamic Metric-Aware 24-Hour Profile & Hourly Timeline (TIME / BATTERY_USED / NETWORK_USED)
     private val allHourlyDeviceMetricsFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllHourlyDeviceMetrics() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllHourlyDeviceMetrics() }
         .gateDbByAutoRefresh(emptyList())
 
     private val allHourlyAppMetricsFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllHourlyAppMetrics() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllHourlyAppMetrics() }
         .gateDbByAutoRefresh(emptyList())
 
     private val allDailyMetricRecordsFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllDailyMetricRecords() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllDailyMetricRecords() }
         .gateDbByAutoRefresh(emptyList())
 
     private val allHourlyAppMetricsWithNameFlow = _refreshTick
-        .flatMapLatest { db.usageDao().observeAllHourlyAppMetricsWithName() }
+        .flatMapLatest { container.effectiveUsageRepository.observeAllHourlyAppMetricsWithName() }
         .gateDbByAutoRefresh(emptyList())
 
     val available24hDates: StateFlow<List<String>> = combine(
@@ -884,7 +897,7 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
         _refreshTick.flatMapLatest { db.usageDao().observeDailySummariesForMonth(year, month) }
 
     fun observeHourlyForDay(localDate: String): Flow<List<HourlyDeviceAggregateEntity>> =
-        _refreshTick.flatMapLatest { db.usageDao().observeHourlyDeviceAggregatesForDate(localDate) }
+        _refreshTick.flatMapLatest { container.effectiveUsageRepository.observeHourlyDeviceAggregatesForDate(localDate) }
 
     // Battery Sessions & Health
     val recentBatterySessions: StateFlow<List<BatterySessionEntity>> = _refreshTick
@@ -1526,10 +1539,10 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                     val weekRange = TimeAndFormatUtils.resolveDateRange(DateRangePreset.LAST_7_DAYS, installEpochMs = installMs, nowMs = now)
 
                     val periodFlow = observeRankingDbSummary(period, installMs)
-                    val todayFlow = if (period == RankingPeriod.TODAY) periodFlow else db.usageDao().observeAppUsageSummaryInRange(todayStr, todayStr)
-                    val yesterdayFlow = db.usageDao().observeAppUsageSummaryInRange(yesterdayRange.startDate, yesterdayRange.endDate)
-                    val weeklyFlow = if (period == RankingPeriod.LAST_7_DAYS) periodFlow else db.usageDao().observeAppUsageSummaryInRange(weekRange.startDate, weekRange.endDate)
-                    val allTimeFlow = if (period == RankingPeriod.ALL_TIME) periodFlow else db.usageDao().observeAllTimeAppUsageSummary()
+                    val todayFlow = if (period == RankingPeriod.TODAY) periodFlow else container.effectiveUsageRepository.observeAppUsageSummaryInRange(todayStr, todayStr)
+                    val yesterdayFlow = container.effectiveUsageRepository.observeAppUsageSummaryInRange(yesterdayRange.startDate, yesterdayRange.endDate)
+                    val weeklyFlow = if (period == RankingPeriod.LAST_7_DAYS) periodFlow else container.effectiveUsageRepository.observeAppUsageSummaryInRange(weekRange.startDate, weekRange.endDate)
+                    val allTimeFlow = if (period == RankingPeriod.ALL_TIME) periodFlow else container.effectiveUsageRepository.observeAllTimeAppUsageSummary()
 
                     val dbSnapshotsFlow = combine(
                         periodFlow,
@@ -2430,6 +2443,9 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
     fun getAppLabel(packageName: String): String = container.networkAndUsageReader.getAppLabel(packageName)
 
     fun observeAppHourlyHistory(packageName: String): Flow<List<HourlyAppAggregateEntity>> =
+        container.effectiveUsageRepository.observeAppLifetimeHourlyHistory(packageName)
+
+    fun observeAppMeasuredHourlyHistory(packageName: String): Flow<List<HourlyAppAggregateEntity>> =
         db.usageDao().observeAppLifetimeHourlyHistory(packageName)
 
     fun observeApp24hPattern(
@@ -2617,7 +2633,8 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                         coefficients = coeff,
                         effectiveCapacityMah = capMah,
                         includeSystemApps = true,
-                        appLabelResolver = ::getAppLabel
+                        appLabelResolver = ::getAppLabel,
+                        minOnBatteryForegroundMs = s.rankingMinOnBatteryMinutes.coerceIn(0, 120) * 60_000L
                     )
                 }.flowOn(Dispatchers.Default)
             }
@@ -2655,10 +2672,16 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                         coefficients = coeff,
                         effectiveCapacityMah = capMah,
                         includeSystemApps = true,
-                        appLabelResolver = ::getAppLabel
+                        appLabelResolver = ::getAppLabel,
+                        minOnBatteryForegroundMs = s.rankingMinOnBatteryMinutes.coerceIn(0, 120) * 60_000L
                     )
                 }.flowOn(Dispatchers.Default)
             }
+    }
+
+    fun setRankingMinOnBatteryMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(0, 120)
+        updateSettings { it.copy(rankingMinOnBatteryMinutes = clamped) }
     }
 
     fun observeBatterySession(sessionId: Long): Flow<BatterySessionEntity?> =
@@ -3441,6 +3464,54 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setHideSystemAppsScreenTime(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(hideSystemAppsScreenTime = enabled) }
+            weeklyAnalytics.invalidateCache()
+            _refreshTick.value += 1
+        }
+    }
+
+    fun refreshSealStatus() {
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) {
+                runCatching { container.aggregationEngine.getSealStatus() }.getOrNull()
+            }
+            if (status != null) {
+                _sealStatus.value = status
+            }
+        }
+    }
+
+    fun sealOlderThanTenDaysNow(onComplete: ((com.example.domain.SealResult?) -> Unit)? = null) {
+        if (_sealingRunning.value) return
+        viewModelScope.launch {
+            _sealingRunning.value = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    container.aggregationEngine.sealAggregatedDataOlderThanTenDays()
+                }
+                val status = withContext(Dispatchers.IO) {
+                    runCatching { container.aggregationEngine.getSealStatus() }.getOrNull()
+                }
+                if (status != null) _sealStatus.value = status
+                _refreshTick.value += 1
+                weeklyAnalytics.invalidateCache()
+                _statusBanner.value = if (result.totalNewlySealed > 0) {
+                    "Sealed ${result.newlySealedAppRows} app and ${result.newlySealedDeviceRows} device row(s) older than 10 days (< ${result.cutoffDate})."
+                } else {
+                    "History older than 10 days (< ${result.cutoffDate}) is sealed and locked."
+                }
+                onComplete?.invoke(result)
+            } catch (e: Exception) {
+                _statusBanner.value = "Sealing failed: ${e.message ?: "unexpected error"}"
+                onComplete?.invoke(null)
+            } finally {
+                _sealingRunning.value = false
+            }
+        }
+    }
+
     fun triggerManualScreenTimeRecovery() {
         viewModelScope.launch {
             val result = container.screenTimeRecoveryEngine.runRecovery(reason = "manual")
@@ -3458,6 +3529,7 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                 _refreshTick.value += 1
                 weeklyAnalytics.invalidateCache()
                 loadStorageStats()
+                refreshSealStatus()
                 _statusBanner.value = if (outcome.status.equals("ERROR", ignoreCase = true) || outcome.status.equals("FAILED", ignoreCase = true)) {
                     outcome.message.ifBlank { "Estimation failed." }
                 } else {
@@ -3466,6 +3538,123 @@ class SupremeViewModel(application: Application) : AndroidViewModel(application)
                 onComplete?.invoke(outcome.rowsWritten)
             } finally {
                 _estimationRunning.value = false
+            }
+        }
+    }
+
+    /**
+     * Manual repair for current day through the latest 7 days (all within the 10-day open window).
+     * Runs sanitization, raw->hourly aggregation, screen-time & OS network recovery,
+     * estimation recalculation, unsealed M/H reconciliation, and daily rollups.
+     * Never modifies sealed rows older than 10 days or overwrites measured (M) data.
+     */
+    fun repairLastSevenDays(onComplete: ((Boolean) -> Unit)? = null) {
+        if (_repairRunning.value) return
+        viewModelScope.launch {
+            _repairRunning.value = true
+            _estimationRunning.value = true
+            val startedMs = System.currentTimeMillis()
+            try {
+                val nowMs = System.currentTimeMillis()
+                val todayCal = java.util.Calendar.getInstance().apply {
+                    timeInMillis = TimeAndFormatUtils.startOfLocalDay(nowMs)
+                }
+                val last7Dates = linkedSetOf<String>()
+                for (offset in 6 downTo 0) {
+                    val cal = (todayCal.clone() as java.util.Calendar).apply {
+                        add(java.util.Calendar.DAY_OF_YEAR, -offset)
+                    }
+                    last7Dates.add(TimeAndFormatUtils.formatLocalDate(cal.timeInMillis))
+                }
+                val earliestDate = last7Dates.first()
+                val latestDate = last7Dates.last()
+                val windowStartMs = TimeAndFormatUtils.parseLocalDateStartMs(earliestDate)
+                val lookbackMs = (nowMs - windowStartMs).coerceAtLeast(7L * 24L * 3_600_000L)
+
+                val sealResult = withContext(Dispatchers.IO) {
+                    runCatching { container.aggregationEngine.sealAggregatedDataOlderThanTenDays(nowMs = nowMs) }.getOrNull()
+                }
+                val sanitized = withContext(Dispatchers.IO) {
+                    runCatching { container.aggregationEngine.sanitizeCorruptedHourlyAggregates() }.getOrDefault(0)
+                }
+                val aggregated = withContext(Dispatchers.IO) {
+                    container.aggregationEngine.runAggregation()
+                }
+                val recoveryResult = container.screenTimeRecoveryEngine.runRecovery(
+                    reason = "manual_7d_repair",
+                    lookbackMs = lookbackMs,
+                    nowMs = nowMs
+                )
+                val estimationOutcome = container.estimationCoordinator.recalculateNow(
+                    reason = "manual_7d_repair",
+                    forceFull = true
+                )
+                val reconciledHours = withContext(Dispatchers.IO) {
+                    container.aggregationEngine.reconcileUnsealedRecoveredForDates(last7Dates, nowMs = nowMs)
+                }
+                withContext(Dispatchers.IO) {
+                    for (date in last7Dates) {
+                        container.aggregationEngine.rebuildDailyAggregateForDate(date)
+                    }
+                }
+
+                bus.readOnlyRefreshHandler?.let { handler -> runCatching { handler.invoke() } }
+                pullLatestBusIntoUi()
+                loadStorageStats()
+                refreshSealStatus()
+                weeklyAnalytics.invalidateCache()
+                _refreshTick.value += 1
+
+                val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+                val hasError = !recoveryResult.lastError.isNullOrBlank() ||
+                    estimationOutcome.status.equals("ERROR", ignoreCase = true) ||
+                    estimationOutcome.status.equals("FAILED", ignoreCase = true)
+                val statusMsg = buildString {
+                    append("Repaired $earliestDate → $latestDate: ")
+                    append("$aggregated session(s) aggregated, $reconciledHours hour(s) reconciled, ")
+                    append("${estimationOutcome.rowsWritten} estimate row(s) updated")
+                    if (sanitized > 0) append(", $sanitized row(s) sanitized")
+                    if (sealResult != null && sealResult.totalNewlySealed > 0) {
+                        append(", ${sealResult.totalNewlySealed} row(s) sealed (>10d)")
+                    }
+                    append(".")
+                    if (!recoveryResult.lastError.isNullOrBlank()) {
+                        append(" Recovery note: ${recoveryResult.lastError}")
+                    }
+                }
+                _lastRepairSummary.value = statusMsg
+                _statusBanner.value = statusMsg
+
+                val report = OperationReportEntity(
+                    type = OperationReportTypes.REPAIR,
+                    createdAtMs = System.currentTimeMillis(),
+                    status = if (hasError) OperationReportStatuses.WARNING else OperationReportStatuses.SUCCESS,
+                    durationMs = durationMs,
+                    title = "7-Day Repair ($earliestDate → $latestDate)",
+                    summaryJson = org.json.JSONObject().apply {
+                        put("startDate", earliestDate)
+                        put("endDate", latestDate)
+                        put("sanitizedRows", sanitized)
+                        put("sessionsAggregated", aggregated)
+                        put("hoursReconciled", reconciledHours)
+                        put("rowsWritten", estimationOutcome.rowsWritten)
+                        put("appsProfiled", estimationOutcome.appsProfiled)
+                        put("note", statusMsg)
+                    }.toString()
+                )
+                runCatching {
+                    container.estimationRepository.saveOperationReport(report)
+                    _lastOperationReport.value = report
+                }
+                onComplete?.invoke(!hasError)
+            } catch (e: Exception) {
+                val errMsg = "7-day repair failed: ${e.message ?: "unexpected error"}"
+                _lastRepairSummary.value = errMsg
+                _statusBanner.value = errMsg
+                onComplete?.invoke(false)
+            } finally {
+                _estimationRunning.value = false
+                _repairRunning.value = false
             }
         }
     }

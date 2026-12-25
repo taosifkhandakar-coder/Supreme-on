@@ -9,6 +9,7 @@ object MeasurementQuality {
     const val ESTIMATED = "ESTIMATED"
     const val RECOVERED = "RECOVERED"
     const val RECOVERY_ESTIMATED = "RECOVERY_ESTIMATED"
+    const val RECOVERY_ONLY = "RECOVERY_ONLY"
     const val PARTIAL = "PARTIAL"
     const val UNAVAILABLE = "UNAVAILABLE"
 }
@@ -144,8 +145,59 @@ data class HourlyAppAggregateEntity(
     val isSealed: Boolean = false,
     val confidence: Double = 1.0,
     val sourceTier: String = MeasurementQuality.MEASURED,
-    val updatedAtMs: Long = 0L
-)
+    val updatedAtMs: Long = 0L,
+    // Unified Recovered (H) columns — stored in the same row, strictly isolated from Measured (M)
+    val recoveredForegroundMs: Long = 0L,
+    val recoveredOnBatteryForegroundMs: Long = 0L,
+    val recoveredChargingForegroundMs: Long = 0L,
+    val recoveredSessionCount: Int = 0,
+    val recoveredLaunchCount: Int = 0,
+    val recoveredAttributedMah: Double? = null,
+    val recoveredAttributedEnergyJ: Double? = null,
+    val recoveredWifiRxBytes: Long? = null,
+    val recoveredWifiTxBytes: Long? = null,
+    val recoveredMobileRxBytes: Long? = null,
+    val recoveredMobileTxBytes: Long? = null,
+    val recoveredQuality: String = "",
+    val recoveredConfidence: Double = 0.0,
+    val recoveredSourceTier: String = "",
+    val recoveredUpdatedAtMs: Long = 0L
+) {
+    val hasMeasuredData: Boolean
+        get() = measurementQuality != MeasurementQuality.RECOVERY_ONLY &&
+            sourceTier != MeasurementQuality.RECOVERY_ONLY
+
+    val hasRecoveredData: Boolean
+        get() = recoveredQuality.isNotEmpty() ||
+            recoveredForegroundMs > 0L ||
+            recoveredSessionCount > 0 ||
+            recoveredAttributedMah != null ||
+            recoveredAttributedEnergyJ != null ||
+            recoveredWifiRxBytes != null ||
+            recoveredWifiTxBytes != null ||
+            recoveredMobileRxBytes != null ||
+            recoveredMobileTxBytes != null
+
+    val fullForegroundMs: Long get() = totalForegroundMs + recoveredForegroundMs
+    val fullOnBatteryForegroundMs: Long get() = onBatteryForegroundMs + recoveredOnBatteryForegroundMs
+    val fullChargingForegroundMs: Long get() = chargingForegroundMs + recoveredChargingForegroundMs
+    val fullSessionCount: Int get() = sessionCount + recoveredSessionCount
+    val fullLaunchCount: Int get() = launchCount + recoveredLaunchCount
+    val fullAttributedMah: Double?
+        get() = when {
+            attributedMah == null && recoveredAttributedMah == null -> null
+            else -> (attributedMah ?: 0.0) + (recoveredAttributedMah ?: 0.0)
+        }
+    val fullAttributedEnergyJ: Double?
+        get() = when {
+            attributedEnergyJ == null && recoveredAttributedEnergyJ == null -> null
+            else -> (attributedEnergyJ ?: 0.0) + (recoveredAttributedEnergyJ ?: 0.0)
+        }
+    val fullWifiRxBytes: Long? get() = wifiRxBytes ?: recoveredWifiRxBytes
+    val fullWifiTxBytes: Long? get() = wifiTxBytes ?: recoveredWifiTxBytes
+    val fullMobileRxBytes: Long? get() = mobileRxBytes ?: recoveredMobileRxBytes
+    val fullMobileTxBytes: Long? get() = mobileTxBytes ?: recoveredMobileTxBytes
+}
 
 @Entity(
     tableName = "hourly_device_aggregates",
@@ -180,8 +232,69 @@ data class HourlyDeviceAggregateEntity(
     val isSealed: Boolean = false,
     val osScreenOnMs: Long = 0L,
     val confidence: Double = 1.0,
-    val updatedAtMs: Long = 0L
-)
+    val updatedAtMs: Long = 0L,
+    // Unified Recovered (H) columns — stored in the same row, strictly isolated from Measured (M)
+    val recoveredScreenOnMs: Long = 0L,
+    val recoveredScreenOffMs: Long = 0L,
+    val recoveredWholeDeviceDischargeMah: Double? = null,
+    val recoveredScreenOnDischargeMah: Double? = null,
+    val recoveredScreenOffDischargeMah: Double? = null,
+    val recoveredAppAttributedMah: Double? = null,
+    val recoveredUnallocatedMah: Double? = null,
+    val recoveredReconciliationAdjustmentMah: Double? = null,
+    val recoveredTotalEnergyJ: Double? = null,
+    val recoveredScreenOffEnergyJ: Double? = null,
+    val recoveredWifiRxBytes: Long? = null,
+    val recoveredWifiTxBytes: Long? = null,
+    val recoveredMobileRxBytes: Long? = null,
+    val recoveredMobileTxBytes: Long? = null,
+    val recoveredQuality: String = "",
+    val recoveredConfidence: Double = 0.0,
+    val recoveredUpdatedAtMs: Long = 0L
+) {
+    val hasMeasuredData: Boolean
+        get() = quality != MeasurementQuality.RECOVERY_ONLY
+
+    val hasRecoveredData: Boolean
+        get() = recoveredQuality.isNotEmpty() ||
+            recoveredScreenOnMs > 0L ||
+            recoveredScreenOffMs > 0L ||
+            recoveredWholeDeviceDischargeMah != null ||
+            recoveredScreenOnDischargeMah != null ||
+            recoveredScreenOffDischargeMah != null ||
+            recoveredTotalEnergyJ != null ||
+            recoveredWifiRxBytes != null ||
+            recoveredWifiTxBytes != null ||
+            recoveredMobileRxBytes != null ||
+            recoveredMobileTxBytes != null
+
+    val fullScreenOnMs: Long get() = screenOnMs + recoveredScreenOnMs
+    val fullScreenOffMs: Long get() = screenOffMs + recoveredScreenOffMs
+    val fullWholeDeviceDischargeMah: Double?
+        get() = when {
+            wholeDeviceDischargeMah == null && recoveredWholeDeviceDischargeMah == null -> null
+            else -> (wholeDeviceDischargeMah ?: 0.0) + (recoveredWholeDeviceDischargeMah ?: 0.0)
+        }
+    val fullScreenOnDischargeMah: Double?
+        get() = when {
+            screenOnDischargeMah == null && recoveredScreenOnDischargeMah == null -> null
+            else -> (screenOnDischargeMah ?: 0.0) + (recoveredScreenOnDischargeMah ?: 0.0)
+        }
+    val fullScreenOffDischargeMah: Double?
+        get() = when {
+            screenOffDischargeMah == null && recoveredScreenOffDischargeMah == null -> null
+            else -> (screenOffDischargeMah ?: 0.0) + (recoveredScreenOffDischargeMah ?: 0.0)
+        }
+    val fullTotalEnergyJ: Double?
+        get() = when {
+            totalEnergyJ == null && recoveredTotalEnergyJ == null -> null
+            else -> (totalEnergyJ ?: 0.0) + (recoveredTotalEnergyJ ?: 0.0)
+        }
+    val fullWifiRxBytes: Long? get() = wifiRxBytes ?: recoveredWifiRxBytes
+    val fullWifiTxBytes: Long? get() = wifiTxBytes ?: recoveredWifiTxBytes
+    val fullMobileRxBytes: Long? get() = mobileRxBytes ?: recoveredMobileRxBytes
+    val fullMobileTxBytes: Long? get() = mobileTxBytes ?: recoveredMobileTxBytes
+}
 
 @Entity(
     tableName = "daily_aggregates",
@@ -624,17 +737,12 @@ data class RecoveredAppCoverageHourEntity(
     val updatedAtMs: Long = 0L
 )
 
-@Entity(
-    tableName = "recovered_hourly_app_screen",
-    indices = [
-        Index(value = ["packageName", "hourStartEpoch"], unique = true),
-        Index(value = ["localDate"]),
-        Index(value = ["year", "month", "dayOfMonth"]),
-        Index(value = ["hourStartEpoch"])
-    ]
-)
+/**
+ * Projection / DTO representing the Recovered (H) columns stored inside
+ * the unified `hourly_app_aggregates` table. No separate Room table exists since schema v11.
+ */
 data class RecoveredHourlyAppScreenEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val id: Long = 0,
     val packageName: String,
     val hourStartEpoch: Long,
     val localDate: String,
@@ -662,16 +770,12 @@ data class RecoveredHourlyAppScreenEntity(
     val source: String get() = measurementQuality
 }
 
-@Entity(
-    tableName = "recovered_hourly_device_screen",
-    indices = [
-        Index(value = ["localDate"]),
-        Index(value = ["year", "month", "dayOfMonth"]),
-        Index(value = ["hourOfDay"])
-    ]
-)
+/**
+ * Projection / DTO representing the Recovered (H) columns stored inside
+ * the unified `hourly_device_aggregates` table. No separate Room table exists since schema v11.
+ */
 data class RecoveredHourlyDeviceScreenEntity(
-    @PrimaryKey val hourStartEpoch: Long,
+    val hourStartEpoch: Long,
     val localDate: String,
     val year: Int,
     val month: Int,
@@ -741,6 +845,7 @@ object OperationReportTypes {
     const val DELETE = "DELETE"
     const val RECOVERY = "RECOVERY"
     const val ESTIMATION = "ESTIMATION"
+    const val REPAIR = "REPAIR"
 }
 
 object OperationReportStatuses {

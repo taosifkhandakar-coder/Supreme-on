@@ -45,9 +45,68 @@ data class DailyDiagnosticsSnapshot(
     val unattributedMs: Long
 )
 
+data class RecoveryWindowBounds(
+    val startDate: String,
+    val endDate: String,
+    val startEpochMs: Long,
+    val endEpochMs: Long,
+    val effectiveStartEpochMs: Long,
+    val effectiveStartDate: String
+)
+
 object ScreenTimeReconciler {
     const val ONE_HOUR_MS = 3_600_000L
     const val NORMAL_DAY_MS = 24L * ONE_HOUR_MS
+    const val RECOVERY_REBUILD_WINDOW_DAYS = 9
+    const val MEASURED_COVERAGE_TOLERANCE_MS = 5_000L
+
+    /**
+     * Single source of truth for the inclusive 9-calendar-day unsealed recovery/restore/rebuild window.
+     * Example: if today is 2026-12-23, covers 2026-12-15..2026-12-23 (exactly 9 distinct local dates);
+     * 2026-12-14 (the 10th day) is strictly before [RecoveryWindowBounds.startDate] and left untouched.
+     */
+    fun computeNineDayWindow(
+        nowMs: Long,
+        sealedUntilEpochMs: Long = 0L,
+        tz: TimeZone = TimeZone.getDefault()
+    ): RecoveryWindowBounds {
+        val endDate = TimeAndFormatUtils.formatLocalDate(nowMs, tz)
+        val cal = Calendar.getInstance(tz)
+        cal.timeInMillis = TimeAndFormatUtils.parseLocalDateStartMs(endDate, tz)
+        cal.add(Calendar.DAY_OF_MONTH, -(RECOVERY_REBUILD_WINDOW_DAYS - 1))
+        val startEpochMs = cal.timeInMillis
+        val startDate = TimeAndFormatUtils.formatLocalDate(startEpochMs, tz)
+        val effectiveStartEpochMs = if (sealedUntilEpochMs > 0L) {
+            maxOf(sealedUntilEpochMs, startEpochMs)
+        } else {
+            startEpochMs
+        }
+        val effectiveStartDate = TimeAndFormatUtils.formatLocalDate(effectiveStartEpochMs, tz)
+        return RecoveryWindowBounds(
+            startDate = startDate,
+            endDate = endDate,
+            startEpochMs = startEpochMs,
+            endEpochMs = nowMs,
+            effectiveStartEpochMs = effectiveStartEpochMs,
+            effectiveStartDate = effectiveStartDate
+        )
+    }
+
+    /**
+     * Returns true ONLY when measured screen-on duration is fully backed by timestamped intervals
+     * (not marked duration-only, non-empty spans, and covering at least measuredOnMs - tolerance).
+     * When false, callers must NEVER treat missing spans as zero overlap or add OS + measured.
+     */
+    fun hasCompleteMeasuredCoverage(
+        measuredOnMs: Long,
+        measuredSpans: List<TimeSpan>,
+        isDurationOnly: Boolean
+    ): Boolean {
+        if (measuredOnMs <= 0L) return true
+        if (isDurationOnly || measuredSpans.isEmpty()) return false
+        val coveredMs = TimeIntervalUtils.totalDurationMs(measuredSpans)
+        return coveredMs + MEASURED_COVERAGE_TOLERANCE_MS >= measuredOnMs
+    }
 
     /** DST-aware duration of the local clock hour starting at [hourStartEpoch]. */
     fun hourLengthMs(hourStartEpoch: Long, tz: TimeZone = TimeZone.getDefault()): Long {

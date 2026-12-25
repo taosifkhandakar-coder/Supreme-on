@@ -391,6 +391,40 @@ interface EstimationDao {
         return a + d + day + tba + tbd
     }
 
+    @Query("DELETE FROM estimated_hourly_app WHERE localDate = :localDate AND hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteUnsealedEstimatedHourlyAppsForDate(localDate: String, sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_hourly_device WHERE localDate = :localDate AND hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteUnsealedEstimatedHourlyDevicesForDate(localDate: String, sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_app WHERE localDate = :localDate AND hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteUnsealedEstimatedTrueBatteryAppsForDate(localDate: String, sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_device WHERE localDate = :localDate AND hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteUnsealedEstimatedTrueBatteryDevicesForDate(localDate: String, sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_hourly_app WHERE hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteEstimatedHourlyAppsFrom(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_hourly_device WHERE hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteEstimatedHourlyDevicesFrom(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_app WHERE hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteEstimatedTrueBatteryAppsFrom(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_device WHERE hourStartEpoch >= :sealedUntilMs")
+    suspend fun deleteEstimatedTrueBatteryDevicesFrom(sealedUntilMs: Long): Int
+
+    @Transaction
+    suspend fun deleteUnsealedEstimatedDataFrom(sealedUntilMs: Long, sealedDateBoundary: String): Int {
+        val a = deleteEstimatedHourlyAppsFrom(sealedUntilMs)
+        val d = deleteEstimatedHourlyDevicesFrom(sealedUntilMs)
+        val day = deleteEstimatedDailyInRange(sealedDateBoundary, "9999-12-31")
+        val tba = deleteEstimatedTrueBatteryAppsFrom(sealedUntilMs)
+        val tbd = deleteEstimatedTrueBatteryDevicesFrom(sealedUntilMs)
+        return a + d + day + tba + tbd
+    }
+
     @Transaction
     suspend fun replaceDayEstimates(
         localDate: String,
@@ -410,6 +444,69 @@ interface EstimationDao {
         if (tbAppRows.isNotEmpty()) upsertEstimatedTrueBatteryApps(tbAppRows)
         deleteEstimatedTrueBatteryDevicesForDate(localDate)
         if (tbDeviceRows.isNotEmpty()) upsertEstimatedTrueBatteryDevices(tbDeviceRows)
+    }
+
+    /**
+     * Atomically replaces ONLY unsealed estimated rows for [localDate] (`hourStartEpoch >= sealedUntilMs`
+     * and not in [protectedHourEpochs]). When [preserveExistingDailyRow] is true (e.g. partially sealed
+     * boundary day), the existing `estimated_daily` summary is left untouched so sealed history is never altered.
+     */
+    @Transaction
+    suspend fun replaceUnsealedDayEstimates(
+        localDate: String,
+        sealedUntilMs: Long,
+        protectedHourEpochs: Set<Long>,
+        preserveExistingDailyRow: Boolean,
+        appRows: List<EstimatedHourlyAppEntity>,
+        deviceRows: List<EstimatedHourlyDeviceEntity>,
+        dailyRow: EstimatedDailyEntity?,
+        tbAppRows: List<EstimatedTrueBatteryAppEntity>,
+        tbDeviceRows: List<EstimatedTrueBatteryDeviceEntity>
+    ) {
+        if (protectedHourEpochs.isEmpty() && !preserveExistingDailyRow && sealedUntilMs <= 0L) {
+            replaceDayEstimates(localDate, appRows, deviceRows, dailyRow, tbAppRows, tbDeviceRows)
+            return
+        }
+        val safeApps = appRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+        val safeDevs = deviceRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+        val safeTbApps = tbAppRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+        val safeTbDevs = tbDeviceRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+
+        if (protectedHourEpochs.isEmpty()) {
+            deleteUnsealedEstimatedHourlyAppsForDate(localDate, sealedUntilMs)
+            deleteUnsealedEstimatedHourlyDevicesForDate(localDate, sealedUntilMs)
+            deleteUnsealedEstimatedTrueBatteryAppsForDate(localDate, sealedUntilMs)
+            deleteUnsealedEstimatedTrueBatteryDevicesForDate(localDate, sealedUntilMs)
+        } else {
+            val existingApps = getEstimatedHourlyAppsForDateSync(localDate)
+                .filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+            val existingDevs = getEstimatedHourlyDevicesForDateSync(localDate)
+                .filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+            val keepApps = getEstimatedHourlyAppsForDateSync(localDate)
+                .filter { it.hourStartEpoch < sealedUntilMs || it.hourStartEpoch in protectedHourEpochs }
+            val keepDevs = getEstimatedHourlyDevicesForDateSync(localDate)
+                .filter { it.hourStartEpoch < sealedUntilMs || it.hourStartEpoch in protectedHourEpochs }
+            if (existingApps.isNotEmpty() || keepApps.isNotEmpty()) {
+                deleteEstimatedHourlyAppsForDate(localDate)
+                if (keepApps.isNotEmpty()) upsertEstimatedHourlyApps(keepApps)
+            }
+            if (existingDevs.isNotEmpty() || keepDevs.isNotEmpty()) {
+                deleteEstimatedHourlyDevicesForDate(localDate)
+                if (keepDevs.isNotEmpty()) upsertEstimatedHourlyDevices(keepDevs)
+            }
+            deleteUnsealedEstimatedTrueBatteryAppsForDate(localDate, sealedUntilMs)
+            deleteUnsealedEstimatedTrueBatteryDevicesForDate(localDate, sealedUntilMs)
+        }
+
+        if (safeApps.isNotEmpty()) upsertEstimatedHourlyApps(safeApps)
+        if (safeDevs.isNotEmpty()) upsertEstimatedHourlyDevices(safeDevs)
+        if (safeTbApps.isNotEmpty()) upsertEstimatedTrueBatteryApps(safeTbApps)
+        if (safeTbDevs.isNotEmpty()) upsertEstimatedTrueBatteryDevices(safeTbDevs)
+
+        if (!preserveExistingDailyRow) {
+            deleteEstimatedDailyForDate(localDate)
+            if (dailyRow != null) upsertEstimatedDaily(dailyRow)
+        }
     }
 
     @Transaction
@@ -436,7 +533,7 @@ interface EstimationDao {
         if (tbDeviceRows.isNotEmpty()) upsertEstimatedTrueBatteryDevices(tbDeviceRows)
     }
 
-    @Query("SELECT MIN(localDate) FROM recovered_hourly_device_screen")
+    @Query("SELECT MIN(localDate) FROM hourly_device_aggregates WHERE recoveredQuality != '' OR recoveredScreenOnMs > 0 OR recoveredScreenOffMs > 0 OR recoveredWholeDeviceDischargeMah IS NOT NULL OR recoveredWifiRxBytes IS NOT NULL OR recoveredWifiTxBytes IS NOT NULL OR recoveredMobileRxBytes IS NOT NULL OR recoveredMobileTxBytes IS NOT NULL")
     suspend fun minRecoveredDate(): String?
 
     @Query("SELECT COUNT(*) FROM estimated_hourly_app WHERE localDate = :localDate")
@@ -455,4 +552,33 @@ interface EstimationDao {
 
     @Query("SELECT COUNT(DISTINCT packageName) FROM estimated_hourly_app")
     suspend fun countDistinctEstimatedPackagesSync(): Int
+
+    // --- Unsealed Estimated Wipe (for Restore Reconstruction: H = R \ M) ---
+    @Query("DELETE FROM estimated_hourly_app WHERE (:sealedUntilMs <= 0 OR hourStartEpoch >= :sealedUntilMs)")
+    suspend fun deleteUnsealedEstimatedHourlyApps(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_hourly_device WHERE (:sealedUntilMs <= 0 OR hourStartEpoch >= :sealedUntilMs)")
+    suspend fun deleteUnsealedEstimatedHourlyDevices(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_daily WHERE (:sealedDateBoundary IS NULL OR localDate >= :sealedDateBoundary)")
+    suspend fun deleteUnsealedEstimatedDaily(sealedDateBoundary: String?): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_app WHERE (:sealedUntilMs <= 0 OR hourStartEpoch >= :sealedUntilMs)")
+    suspend fun deleteUnsealedEstimatedTrueBatteryApps(sealedUntilMs: Long): Int
+
+    @Query("DELETE FROM estimated_true_battery_hourly_device WHERE (:sealedUntilMs <= 0 OR hourStartEpoch >= :sealedUntilMs)")
+    suspend fun deleteUnsealedEstimatedTrueBatteryDevices(sealedUntilMs: Long): Int
+
+    @Transaction
+    suspend fun deleteUnsealedEstimatedData(
+        sealedUntilMs: Long,
+        sealedDateBoundary: String?
+    ): Int {
+        val a = deleteUnsealedEstimatedHourlyApps(sealedUntilMs)
+        val d = deleteUnsealedEstimatedHourlyDevices(sealedUntilMs)
+        val day = deleteUnsealedEstimatedDaily(sealedDateBoundary)
+        val tba = deleteUnsealedEstimatedTrueBatteryApps(sealedUntilMs)
+        val tbd = deleteUnsealedEstimatedTrueBatteryDevices(sealedUntilMs)
+        return a + d + day + tba + tbd
+    }
 }

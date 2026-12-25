@@ -1,9 +1,15 @@
 package com.example.ui.screens
 
 import android.graphics.drawable.Drawable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,11 +20,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -28,23 +37,34 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import com.example.domain.DayBasedAverageSnapshot
 import com.example.domain.DistributionHistoryFilter
 import com.example.domain.InsightTone
@@ -125,7 +145,10 @@ internal fun WeeklyFilterChip(
  * Sub-Tab 1: Weekly Overview + 7-Day Chart + Weekly Insights (Usage pipe aesthetic).
  */
 fun LazyListScope.weeklyOverviewItems(
-    overview: WeeklyOverviewSnapshot?
+    overview: WeeklyOverviewSnapshot?,
+    isCurrentWeek: Boolean = true,
+    onSwipePreviousWeek: () -> Unit = {},
+    onSwipeNextWeek: () -> Unit = {}
 ) {
     if (overview == null) {
         item {
@@ -235,7 +258,121 @@ fun LazyListScope.weeklyOverviewItems(
 
     item(key = "wk_overview_7day_chart") {
         val tc = LocalTelemetryColors.current
-        TelemetryCard(contentPadding = PaddingValues(14.dp)) {
+        val density = LocalDensity.current
+        val haptics = LocalHapticFeedback.current
+        val scope = rememberCoroutineScope()
+        val swipeThresholdPx = with(density) { 64.dp.toPx() }
+        val maxVisualOffsetPx = with(density) { 120.dp.toPx() }
+        val offsetX = remember { Animatable(0f) }
+        val latestIsCurrentWeek by rememberUpdatedState(isCurrentWeek)
+        val latestOnPrev by rememberUpdatedState(onSwipePreviousWeek)
+        val latestOnNext by rememberUpdatedState(onSwipeNextWeek)
+        var thresholdCrossed by remember { mutableStateOf(false) }
+        var lastWeekKey by remember { mutableStateOf(week.weekStartDate) }
+        var lastSwipeDirection by remember { mutableStateOf(0) } // +1 = prev (right), -1 = next (left)
+
+        // Smoothly animate new week's chart sliding in from the opposite side after a swipe
+        LaunchedEffect(week.weekStartDate) {
+            if (week.weekStartDate != lastWeekKey) {
+                val enterFrom = when {
+                    lastSwipeDirection > 0 -> -maxVisualOffsetPx * 0.65f
+                    lastSwipeDirection < 0 -> maxVisualOffsetPx * 0.65f
+                    else -> 0f
+                }
+                lastWeekKey = week.weekStartDate
+                lastSwipeDirection = 0
+                if (enterFrom != 0f) {
+                    offsetX.snapTo(enterFrom)
+                    offsetX.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioLowBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
+                }
+            }
+        }
+
+        val dragProgress = (offsetX.value / swipeThresholdPx).coerceIn(-1.2f, 1.2f)
+        val isDraggingPrev = dragProgress > 0.15f
+        val isDraggingNext = dragProgress < -0.15f
+
+        TelemetryCard(
+            contentPadding = PaddingValues(14.dp),
+            modifier = Modifier
+                .clipToBounds()
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { thresholdCrossed = false },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            val cur = offsetX.value
+                            val dampedDelta = if (cur + dragAmount < 0f && latestIsCurrentWeek) {
+                                // Rubber-band resistance when trying to swipe past current week
+                                dragAmount * 0.22f
+                            } else {
+                                dragAmount * 0.92f
+                            }
+                            val next = (cur + dampedDelta).coerceIn(-maxVisualOffsetPx, maxVisualOffsetPx)
+                            val crossedNow = if (next < 0f && latestIsCurrentWeek) {
+                                false
+                            } else {
+                                abs(next) >= swipeThresholdPx
+                            }
+                            if (crossedNow && !thresholdCrossed) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            thresholdCrossed = crossedNow
+                            scope.launch { offsetX.snapTo(next) }
+                        },
+                        onDragCancel = {
+                            thresholdCrossed = false
+                            scope.launch {
+                                offsetX.animateTo(
+                                    0f,
+                                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
+                                )
+                            }
+                        },
+                        onDragEnd = {
+                            val finalX = offsetX.value
+                            thresholdCrossed = false
+                            when {
+                                finalX >= swipeThresholdPx -> {
+                                    lastSwipeDirection = 1
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            maxVisualOffsetPx * 0.85f,
+                                            tween(durationMillis = 120, easing = FastOutSlowInEasing)
+                                        )
+                                        latestOnPrev()
+                                    }
+                                }
+                                finalX <= -swipeThresholdPx && !latestIsCurrentWeek -> {
+                                    lastSwipeDirection = -1
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            -maxVisualOffsetPx * 0.85f,
+                                            tween(durationMillis = 120, easing = FastOutSlowInEasing)
+                                        )
+                                        latestOnNext()
+                                    }
+                                }
+                                else -> {
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            0f,
+                                            spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+                .testTag("weekly_7day_swipe_card")
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -250,15 +387,54 @@ fun LazyListScope.weeklyOverviewItems(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Sat–Fri · Tap bar for day total",
+                            text = "Sat–Fri · Swipe ↔ week · Tap bar",
                             style = MaterialTheme.typography.labelSmall,
                             color = tc.textMuted
                         )
                     }
                 }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = null,
+                        tint = if (isDraggingPrev) tc.cyan else tc.textMuted.copy(alpha = 0.55f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "${WeeklyCalendarUtils.formatShortDate(week.weekStartDate)}",
+                        style = MonoValueSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                        color = if (isDraggingPrev || (isDraggingNext && !isCurrentWeek)) tc.cyan else tc.textMuted
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = when {
+                            isCurrentWeek -> tc.textMuted.copy(alpha = 0.22f)
+                            isDraggingNext -> tc.cyan
+                            else -> tc.textMuted.copy(alpha = 0.55f)
+                        },
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
             Spacer(Modifier.height(10.dp))
-            WeeklySevenDayChart(days = week.days)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        translationX = offsetX.value
+                        val norm = (abs(offsetX.value) / maxVisualOffsetPx).coerceIn(0f, 1f)
+                        alpha = 1f - (norm * 0.42f)
+                        val scale = 1f - (norm * 0.03f)
+                        scaleX = scale
+                        scaleY = scale
+                    }
+            ) {
+                WeeklySevenDayChart(days = week.days)
+            }
         }
     }
 
@@ -618,17 +794,32 @@ fun LazyListScope.weeklyIndependentDistributionItems(
                     }
                 }
             }
-            val (axisMax, ticks) = remember(devSeries.totalValue, cumState.metric) {
+            val peakVal = remember(devSeries.totalValue, devSeries.ghostPoints) {
+                maxOf(
+                    devSeries.totalValue,
+                    devSeries.ghostPoints.maxOfOrNull { it.cumulativeValue } ?: 0.0
+                )
+            }
+            val (axisMax, ticks) = remember(peakVal, cumState.metric) {
                 when (cumState.metric) {
-                    AppCumulativeMetric.SCREEN_TIME -> CumulativeCurveEngine.computeDurationAxisTicks(devSeries.totalValue.toLong())
-                    AppCumulativeMetric.BATTERY_USED -> CumulativeCurveEngine.computeMahAxisTicks(devSeries.totalValue)
+                    AppCumulativeMetric.SCREEN_TIME -> CumulativeCurveEngine.computeDurationAxisTicks(peakVal.toLong())
+                    AppCumulativeMetric.BATTERY_USED -> CumulativeCurveEngine.computeMahAxisTicks(peakVal)
                     AppCumulativeMetric.DATA_USED -> {
-                        val safePeak = devSeries.totalValue.coerceAtLeast(1024.0)
+                        val safePeak = peakVal.coerceAtLeast(1024.0)
                         val step = safePeak / 4.0
                         val niceMax = step * 4.0
                         niceMax to List(5) { idx -> (niceMax - idx * step).coerceAtLeast(0.0) }
                     }
                 }
+            }
+            val deltaSuffix = devSeries.deltaPct?.let { d ->
+                val sign = if (d >= 0) "+" else ""
+                " ($sign${String.format(Locale.US, "%.0f%%", d)})"
+            }.orEmpty()
+            val windowDays = remember(cumState.startDate, cumState.endDate) {
+                if (cumState.startDate.isNotBlank() && cumState.endDate.isNotBlank()) {
+                    WeeklyCalendarUtils.datesInInclusiveRange(cumState.startDate, cumState.endDate).size.coerceAtLeast(1)
+                } else 0
             }
             val formatTick: (Double) -> String = remember(cumState.metric) {
                 { v ->
@@ -674,7 +865,7 @@ fun LazyListScope.weeklyIndependentDistributionItems(
                     axisMax = axisMax,
                     formatValue = formatVal,
                     formatTick = formatTick,
-                    endpointBadgeText = formatVal(devSeries.totalValue),
+                    endpointBadgeText = "${formatVal(devSeries.totalValue)}$deltaSuffix",
                     startAxisLabel = startLbl,
                     midAxisLabel = if (devSeries.isHourly) "Mid" else "",
                     endAxisLabel = endLbl,
@@ -682,6 +873,10 @@ fun LazyListScope.weeklyIndependentDistributionItems(
                     secondaryAccentColor = if (screenTimeMode == ScreenTimeDisplayMode.FULL && cumState.metric == AppCumulativeMetric.SCREEN_TIME) tc.amber else null,
                     secondarySeriesLabel = if (screenTimeMode == ScreenTimeDisplayMode.FULL && cumState.metric == AppCumulativeMetric.SCREEN_TIME) "Recovered" else null,
                     badgeText = if (hasSelectedApp) "${String.format(Locale.US, "%.0f%%", appSharePct)} share" else null,
+                    footerHint = if (devSeries.ghostPoints.size >= 2 && windowDays > 0) {
+                        "Dashed grey: prior ${windowDays}d • Tap/drag to inspect"
+                    } else "Tap or drag curve to inspect date, cumulative & delta",
+                    footerMeta = "${devSeries.points.size} pts",
                     resetKey = resetKey,
                     compareSeries = if (hasSelectedApp && appSeries != null && appSeries.hasData) appSeries else null,
                     compareAccentColor = if (hasSelectedApp) compareAccent else null,

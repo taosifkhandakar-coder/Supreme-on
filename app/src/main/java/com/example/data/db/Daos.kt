@@ -351,17 +351,143 @@ interface UsageDao {
     )
     suspend fun getHourlyAppAggregate(pkg: String, hourStart: Long): HourlyAppAggregateEntity?
 
+    @Query(
+        "SELECT * FROM hourly_app_aggregates WHERE packageName = :pkg AND hourStartEpoch = :hourStart AND measurementQuality != 'RECOVERY_ONLY' LIMIT 1"
+    )
+    suspend fun getMeasuredHourlyAppAggregate(pkg: String, hourStart: Long): HourlyAppAggregateEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertHourlyAppAggregate(aggregate: HourlyAppAggregateEntity)
 
-    @Query("DELETE FROM hourly_app_aggregates WHERE hourStartEpoch = :hourStart")
-    suspend fun deleteHourlyAppAggregatesForHour(hourStart: Long)
+    @Transaction
+    suspend fun upsertMeasuredHourlyAppPreservingRecovered(aggregate: HourlyAppAggregateEntity) {
+        val existing = getHourlyAppAggregate(aggregate.packageName, aggregate.hourStartEpoch)
+        if (existing != null && existing.isSealed) return
+        val merged = if (existing != null && existing.hasRecoveredData) {
+            aggregate.copy(
+                id = existing.id,
+                isSealed = aggregate.isSealed || existing.isSealed,
+                recoveredForegroundMs = existing.recoveredForegroundMs,
+                recoveredOnBatteryForegroundMs = existing.recoveredOnBatteryForegroundMs,
+                recoveredChargingForegroundMs = existing.recoveredChargingForegroundMs,
+                recoveredSessionCount = existing.recoveredSessionCount,
+                recoveredLaunchCount = existing.recoveredLaunchCount,
+                recoveredAttributedMah = existing.recoveredAttributedMah,
+                recoveredAttributedEnergyJ = existing.recoveredAttributedEnergyJ,
+                recoveredWifiRxBytes = existing.recoveredWifiRxBytes,
+                recoveredWifiTxBytes = existing.recoveredWifiTxBytes,
+                recoveredMobileRxBytes = existing.recoveredMobileRxBytes,
+                recoveredMobileTxBytes = existing.recoveredMobileTxBytes,
+                recoveredQuality = existing.recoveredQuality,
+                recoveredConfidence = existing.recoveredConfidence,
+                recoveredSourceTier = existing.recoveredSourceTier,
+                recoveredUpdatedAtMs = existing.recoveredUpdatedAtMs
+            )
+        } else if (existing != null) {
+            aggregate.copy(
+                id = existing.id,
+                isSealed = aggregate.isSealed || existing.isSealed
+            )
+        } else {
+            aggregate
+        }
+        upsertHourlyAppAggregate(merged)
+    }
+
+    @Query(
+        """
+        UPDATE hourly_app_aggregates
+        SET totalForegroundMs = 0,
+            onBatteryForegroundMs = 0,
+            chargingForegroundMs = 0,
+            sessionCount = 0,
+            launchCount = 0,
+            attributedMah = NULL,
+            attributedEnergyJ = NULL,
+            wifiRxBytes = NULL,
+            wifiTxBytes = NULL,
+            mobileRxBytes = NULL,
+            mobileTxBytes = NULL,
+            measurementQuality = 'RECOVERY_ONLY',
+            confidence = 0.0,
+            sourceTier = 'RECOVERY_ONLY'
+        WHERE hourStartEpoch = :hourStart
+          AND (recoveredQuality != '' OR recoveredForegroundMs > 0 OR recoveredSessionCount > 0
+               OR recoveredAttributedMah IS NOT NULL OR recoveredAttributedEnergyJ IS NOT NULL
+               OR recoveredWifiRxBytes IS NOT NULL OR recoveredWifiTxBytes IS NOT NULL
+               OR recoveredMobileRxBytes IS NOT NULL OR recoveredMobileTxBytes IS NOT NULL)
+        """
+    )
+    suspend fun clearMeasuredAppColumnsForHourWhereRecovered(hourStart: Long)
+
+    @Query(
+        """
+        DELETE FROM hourly_app_aggregates
+        WHERE hourStartEpoch = :hourStart
+          AND recoveredQuality = ''
+          AND recoveredForegroundMs = 0
+          AND recoveredSessionCount = 0
+          AND recoveredAttributedMah IS NULL
+          AND recoveredAttributedEnergyJ IS NULL
+          AND recoveredWifiRxBytes IS NULL
+          AND recoveredWifiTxBytes IS NULL
+          AND recoveredMobileRxBytes IS NULL
+          AND recoveredMobileTxBytes IS NULL
+        """
+    )
+    suspend fun deleteEmptyHourlyAppAggregatesForHour(hourStart: Long)
+
+    @Transaction
+    suspend fun deleteHourlyAppAggregatesForHour(hourStart: Long) {
+        clearMeasuredAppColumnsForHourWhereRecovered(hourStart)
+        deleteEmptyHourlyAppAggregatesForHour(hourStart)
+    }
 
     @Query("SELECT * FROM hourly_device_aggregates WHERE hourStartEpoch = :hourStart LIMIT 1")
     suspend fun getHourlyDeviceAggregate(hourStart: Long): HourlyDeviceAggregateEntity?
 
+    @Query("SELECT * FROM hourly_device_aggregates WHERE hourStartEpoch = :hourStart AND quality != 'RECOVERY_ONLY' LIMIT 1")
+    suspend fun getMeasuredHourlyDeviceAggregate(hourStart: Long): HourlyDeviceAggregateEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertHourlyDeviceAggregate(aggregate: HourlyDeviceAggregateEntity)
+
+    @Transaction
+    suspend fun upsertMeasuredHourlyDevicePreservingRecovered(aggregate: HourlyDeviceAggregateEntity) {
+        val existing = getHourlyDeviceAggregate(aggregate.hourStartEpoch)
+        if (existing != null && existing.isSealed) return
+        val merged = if (existing != null && existing.hasRecoveredData) {
+            aggregate.copy(
+                isSealed = aggregate.isSealed || existing.isSealed,
+                osScreenOnMs = maxOf(aggregate.osScreenOnMs, existing.osScreenOnMs),
+                recoveredScreenOnMs = existing.recoveredScreenOnMs,
+                recoveredScreenOffMs = existing.recoveredScreenOffMs,
+                recoveredWholeDeviceDischargeMah = existing.recoveredWholeDeviceDischargeMah,
+                recoveredScreenOnDischargeMah = existing.recoveredScreenOnDischargeMah,
+                recoveredScreenOffDischargeMah = existing.recoveredScreenOffDischargeMah,
+                recoveredAppAttributedMah = existing.recoveredAppAttributedMah,
+                recoveredUnallocatedMah = existing.recoveredUnallocatedMah,
+                recoveredReconciliationAdjustmentMah = existing.recoveredReconciliationAdjustmentMah,
+                recoveredTotalEnergyJ = existing.recoveredTotalEnergyJ,
+                recoveredScreenOffEnergyJ = existing.recoveredScreenOffEnergyJ,
+                recoveredWifiRxBytes = existing.recoveredWifiRxBytes,
+                recoveredWifiTxBytes = existing.recoveredWifiTxBytes,
+                recoveredMobileRxBytes = existing.recoveredMobileRxBytes,
+                recoveredMobileTxBytes = existing.recoveredMobileTxBytes,
+                recoveredQuality = existing.recoveredQuality,
+                recoveredConfidence = existing.recoveredConfidence,
+                recoveredUpdatedAtMs = existing.recoveredUpdatedAtMs
+            )
+        } else if (existing != null) {
+            aggregate.copy(
+                isSealed = aggregate.isSealed || existing.isSealed,
+                osScreenOnMs = maxOf(aggregate.osScreenOnMs, existing.osScreenOnMs)
+            )
+        } else {
+            aggregate
+        }
+        upsertHourlyDeviceAggregate(merged)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDailyAggregate(aggregate: DailyAggregateEntity)
@@ -372,20 +498,44 @@ interface UsageDao {
     @Query("UPDATE hourly_device_aggregates SET isSealed = 1, updatedAtMs = :updatedAtMs WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
     suspend fun sealMeasuredHourlyDevicesBefore(cutoffMs: Long, updatedAtMs: Long): Int
 
-    @Query("SELECT * FROM hourly_app_aggregates WHERE localDate = :localDate")
+    @Query("SELECT COUNT(*) FROM hourly_app_aggregates WHERE isSealed = 1")
+    suspend fun countSealedHourlyApps(): Int
+
+    @Query("SELECT COUNT(*) FROM hourly_device_aggregates WHERE isSealed = 1")
+    suspend fun countSealedHourlyDevices(): Int
+
+    @Query("SELECT COUNT(*) FROM hourly_app_aggregates WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun countUnsealedHourlyAppsBefore(cutoffMs: Long): Int
+
+    @Query("SELECT COUNT(*) FROM hourly_device_aggregates WHERE hourStartEpoch < :cutoffMs AND isSealed = 0")
+    suspend fun countUnsealedHourlyDevicesBefore(cutoffMs: Long): Int
+
+    @Query("SELECT MIN(localDate) FROM hourly_device_aggregates WHERE isSealed = 1")
+    suspend fun minSealedDeviceDate(): String?
+
+    @Query("SELECT MAX(localDate) FROM hourly_device_aggregates WHERE isSealed = 1")
+    suspend fun maxSealedDeviceDate(): String?
+
+    @Query("SELECT COUNT(*) FROM hourly_app_aggregates WHERE localDate = :localDate AND isSealed = 1")
+    suspend fun countSealedHourlyAppsForDate(localDate: String): Int
+
+    @Query("SELECT COUNT(*) FROM hourly_device_aggregates WHERE localDate = :localDate AND isSealed = 1")
+    suspend fun countSealedHourlyDevicesForDate(localDate: String): Int
+
+    @Query("SELECT * FROM hourly_app_aggregates WHERE localDate = :localDate AND measurementQuality != 'RECOVERY_ONLY'")
     suspend fun getHourlyAppAggregatesForDate(localDate: String): List<HourlyAppAggregateEntity>
 
-    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate = :localDate ORDER BY hourOfDay ASC")
+    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate = :localDate AND quality != 'RECOVERY_ONLY' ORDER BY hourOfDay ASC")
     suspend fun getHourlyDeviceAggregatesForDateSync(localDate: String): List<HourlyDeviceAggregateEntity>
 
-    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate = :localDate ORDER BY hourOfDay ASC")
+    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate = :localDate AND quality != 'RECOVERY_ONLY' ORDER BY hourOfDay ASC")
     fun observeHourlyDeviceAggregatesForDate(localDate: String): Flow<List<HourlyDeviceAggregateEntity>>
 
     @Query(
         """
         SELECT hourOfDay, SUM(totalForegroundMs) AS totalForegroundMs
         FROM hourly_app_aggregates
-        WHERE localDate = :localDate
+        WHERE localDate = :localDate AND measurementQuality != 'RECOVERY_ONLY'
         GROUP BY hourOfDay
         ORDER BY hourOfDay ASC
         """
@@ -404,44 +554,50 @@ interface UsageDao {
     @Query(
         """
         SELECT * FROM hourly_app_aggregates
-        WHERE packageName = :packageName
+        WHERE packageName = :packageName AND measurementQuality != 'RECOVERY_ONLY'
         ORDER BY hourStartEpoch ASC
         """
     )
     suspend fun getAllHourlyAggregatesForAppSync(packageName: String): List<HourlyAppAggregateEntity>
 
-    @Query("SELECT * FROM hourly_app_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_app_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch AND measurementQuality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     suspend fun getHourlyAppAggregatesInEpochRange(startEpoch: Long, endEpoch: Long): List<HourlyAppAggregateEntity>
 
-    @Query("SELECT * FROM hourly_app_aggregates ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_app_aggregates WHERE measurementQuality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     suspend fun getAllHourlyAppAggregatesSync(): List<HourlyAppAggregateEntity>
 
-    @Query("SELECT * FROM hourly_device_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_app_aggregates ORDER BY hourStartEpoch ASC")
+    suspend fun getAllUnifiedHourlyAppAggregatesSync(): List<HourlyAppAggregateEntity>
+
+    @Query("SELECT * FROM hourly_device_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch AND quality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     suspend fun getHourlyDeviceAggregatesInEpochRange(startEpoch: Long, endEpoch: Long): List<HourlyDeviceAggregateEntity>
 
-    @Query("SELECT * FROM hourly_device_aggregates ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_device_aggregates WHERE quality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     suspend fun getAllHourlyDeviceAggregatesSync(): List<HourlyDeviceAggregateEntity>
 
-    @Query("SELECT * FROM hourly_app_aggregates WHERE localDate BETWEEN :startDate AND :endDate ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_device_aggregates ORDER BY hourStartEpoch ASC")
+    suspend fun getAllUnifiedHourlyDeviceAggregatesSync(): List<HourlyDeviceAggregateEntity>
+
+    @Query("SELECT * FROM hourly_app_aggregates WHERE localDate BETWEEN :startDate AND :endDate AND measurementQuality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     fun observeHourlyAppAggregatesInRange(startDate: String, endDate: String): Flow<List<HourlyAppAggregateEntity>>
 
-    @Query("SELECT * FROM hourly_app_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_app_aggregates WHERE hourStartEpoch BETWEEN :startEpoch AND :endEpoch AND measurementQuality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     fun observeHourlyAppAggregatesInEpochRange(startEpoch: Long, endEpoch: Long): Flow<List<HourlyAppAggregateEntity>>
 
-    @Query("SELECT * FROM hourly_app_aggregates ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_app_aggregates WHERE measurementQuality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     fun observeAllHourlyAppAggregates(): Flow<List<HourlyAppAggregateEntity>>
 
-    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate BETWEEN :startDate AND :endDate ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_device_aggregates WHERE localDate BETWEEN :startDate AND :endDate AND quality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     fun observeHourlyDeviceAggregatesInRange(startDate: String, endDate: String): Flow<List<HourlyDeviceAggregateEntity>>
 
-    @Query("SELECT * FROM hourly_device_aggregates ORDER BY hourStartEpoch ASC")
+    @Query("SELECT * FROM hourly_device_aggregates WHERE quality != 'RECOVERY_ONLY' ORDER BY hourStartEpoch ASC")
     fun observeAllHourlyDeviceAggregates(): Flow<List<HourlyDeviceAggregateEntity>>
 
     @Query(
         """
         SELECT hourOfDay, AVG(screenOnMs) AS avgScreenOnMs, COUNT(DISTINCT localDate) AS sampleDays
         FROM hourly_device_aggregates
-        WHERE localDate != :excludeDate
+        WHERE localDate != :excludeDate AND quality != 'RECOVERY_ONLY'
         GROUP BY hourOfDay
         ORDER BY hourOfDay ASC
         """
@@ -452,13 +608,14 @@ interface UsageDao {
     fun observeDailyAggregate(localDate: String): Flow<DailyAggregateEntity?>
 
     // 24H Profile & Total Hourly Timeline queries (zero schema changes)
-    @Query("SELECT localDate, hourOfDay, screenOnMs FROM hourly_device_aggregates")
+    @Query("SELECT localDate, hourOfDay, screenOnMs FROM hourly_device_aggregates WHERE quality != 'RECOVERY_ONLY'")
     fun observeAllHourlyDeviceScreenTime(): Flow<List<DateHourScreenRow>>
 
     @Query(
         """
         SELECT localDate, hourOfDay, SUM(totalForegroundMs) AS totalForegroundMs
         FROM hourly_app_aggregates
+        WHERE measurementQuality != 'RECOVERY_ONLY'
         GROUP BY localDate, hourOfDay
         """
     )
@@ -471,7 +628,7 @@ interface UsageDao {
         """
         SELECT localDate, hourOfDay, screenOnMs
         FROM hourly_device_aggregates
-        WHERE localDate BETWEEN :startDate AND :endDate
+        WHERE localDate BETWEEN :startDate AND :endDate AND quality != 'RECOVERY_ONLY'
         """
     )
     fun observeHourlyDeviceScreenInRange(startDate: String, endDate: String): Flow<List<DateHourScreenRow>>
@@ -487,7 +644,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.attributedMah) > 0 THEN SUM(h.attributedMah) ELSE NULL END AS attributedMah
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
-        WHERE h.localDate BETWEEN :startDate AND :endDate
+        WHERE h.localDate BETWEEN :startDate AND :endDate AND h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.hourOfDay, h.packageName
         ORDER BY h.hourOfDay ASC, totalForegroundMs DESC
         """
@@ -509,6 +666,7 @@ interface UsageDao {
         SELECT localDate, hourOfDay, screenOnMs, wholeDeviceDischargeMah, appAttributedMah,
                totalEnergyJ, wifiRxBytes, wifiTxBytes, mobileRxBytes, mobileTxBytes
         FROM hourly_device_aggregates
+        WHERE quality != 'RECOVERY_ONLY'
         """
     )
     fun observeAllHourlyDeviceMetrics(): Flow<List<DateHourDeviceMetricRow>>
@@ -524,6 +682,7 @@ interface UsageDao {
                CASE WHEN COUNT(mobileRxBytes) > 0 THEN SUM(mobileRxBytes) ELSE NULL END AS mobileRxBytes,
                CASE WHEN COUNT(mobileTxBytes) > 0 THEN SUM(mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates
+        WHERE measurementQuality != 'RECOVERY_ONLY'
         GROUP BY localDate, hourOfDay
         """
     )
@@ -544,7 +703,7 @@ interface UsageDao {
         SELECT localDate, hourOfDay, screenOnMs, wholeDeviceDischargeMah, appAttributedMah,
                totalEnergyJ, wifiRxBytes, wifiTxBytes, mobileRxBytes, mobileTxBytes
         FROM hourly_device_aggregates
-        WHERE localDate BETWEEN :startDate AND :endDate
+        WHERE localDate BETWEEN :startDate AND :endDate AND quality != 'RECOVERY_ONLY'
         """
     )
     fun observeHourlyDeviceMetricsInRange(startDate: String, endDate: String): Flow<List<DateHourDeviceMetricRow>>
@@ -565,7 +724,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
-        WHERE h.localDate BETWEEN :startDate AND :endDate
+        WHERE h.localDate BETWEEN :startDate AND :endDate AND h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.hourOfDay, h.packageName
         ORDER BY h.hourOfDay ASC, totalForegroundMs DESC
         """
@@ -600,6 +759,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
+        WHERE h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.localDate, h.hourOfDay, h.packageName
         ORDER BY h.localDate DESC, h.hourOfDay ASC, totalForegroundMs DESC
         """
@@ -612,7 +772,7 @@ interface UsageDao {
     @Query("SELECT * FROM daily_aggregates ORDER BY localDate ASC")
     fun observeAllDailyAggregatesFull(): Flow<List<DailyAggregateEntity>>
 
-    @Query("SELECT DISTINCT localDate FROM hourly_device_aggregates ORDER BY localDate ASC")
+    @Query("SELECT DISTINCT localDate FROM hourly_device_aggregates WHERE quality != 'RECOVERY_ONLY' ORDER BY localDate ASC")
     fun observeHourlyDeviceTrackedDates(): Flow<List<String>>
 
     @Query("SELECT * FROM daily_aggregates ORDER BY localDate DESC")
@@ -640,7 +800,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
-        WHERE h.localDate BETWEEN :startDate AND :endDate
+        WHERE h.localDate BETWEEN :startDate AND :endDate AND h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.packageName
         ORDER BY totalForegroundMs DESC
         """
@@ -666,7 +826,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
-        WHERE h.hourStartEpoch >= :startHourEpoch AND h.hourStartEpoch <= :endHourEpoch
+        WHERE h.hourStartEpoch >= :startHourEpoch AND h.hourStartEpoch <= :endHourEpoch AND h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.packageName
         ORDER BY totalForegroundMs DESC
         """
@@ -692,6 +852,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
+        WHERE h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.packageName
         ORDER BY totalForegroundMs DESC
         """
@@ -701,7 +862,7 @@ interface UsageDao {
     @Query(
         """
         SELECT * FROM hourly_app_aggregates
-        WHERE packageName = :packageName AND localDate BETWEEN :startDate AND :endDate
+        WHERE packageName = :packageName AND localDate BETWEEN :startDate AND :endDate AND measurementQuality != 'RECOVERY_ONLY'
         ORDER BY hourStartEpoch DESC
         """
     )
@@ -731,6 +892,7 @@ interface UsageDao {
             CASE WHEN COUNT(h.mobileTxBytes) > 0 THEN SUM(h.mobileTxBytes) ELSE NULL END AS mobileTxBytes
         FROM hourly_app_aggregates h
         LEFT JOIN app_identities a ON h.packageName = a.packageName
+        WHERE h.measurementQuality != 'RECOVERY_ONLY'
         GROUP BY h.packageName, h.localDate
         """
     )
@@ -739,7 +901,7 @@ interface UsageDao {
     @Query(
         """
         SELECT * FROM hourly_app_aggregates
-        WHERE packageName = :packageName
+        WHERE packageName = :packageName AND measurementQuality != 'RECOVERY_ONLY'
         ORDER BY hourStartEpoch DESC
         LIMIT 10000
         """
@@ -749,7 +911,7 @@ interface UsageDao {
     @Query(
         """
         SELECT * FROM hourly_app_aggregates
-        WHERE hourStartEpoch = :hourStartEpoch
+        WHERE hourStartEpoch = :hourStartEpoch AND measurementQuality != 'RECOVERY_ONLY'
         ORDER BY totalForegroundMs DESC
         """
     )
@@ -796,24 +958,89 @@ interface UsageDao {
     @Query("SELECT * FROM daily_aggregates WHERE year = :year AND month = :month ORDER BY dayOfMonth DESC")
     fun observeDailySummariesForMonth(year: Int, month: Int): Flow<List<DailyAggregateEntity>>
 
-    @Query("SELECT COUNT(*) FROM hourly_app_aggregates")
+    @Query("SELECT COUNT(*) FROM hourly_app_aggregates WHERE measurementQuality != 'RECOVERY_ONLY'")
     suspend fun countHourlyAppAggregates(): Int
 
-    @Query("SELECT COUNT(*) FROM hourly_device_aggregates")
+    @Query("SELECT COUNT(*) FROM hourly_device_aggregates WHERE quality != 'RECOVERY_ONLY'")
     suspend fun countHourlyDeviceAggregates(): Int
 
     @Query("SELECT COUNT(*) FROM daily_aggregates")
     suspend fun countDailyAggregates(): Int
 
-    // Selective deletion (independent of USB & Charging history)
-    @Query("DELETE FROM hourly_app_aggregates WHERE localDate BETWEEN :startDate AND :endDate")
-    suspend fun deleteAppUsageInRange(startDate: String, endDate: String)
+    // Selective deletion (independent of USB, Charging, and Recovered H columns)
+    @Query(
+        """
+        UPDATE hourly_app_aggregates
+        SET totalForegroundMs = 0, onBatteryForegroundMs = 0, chargingForegroundMs = 0,
+            sessionCount = 0, launchCount = 0, attributedMah = NULL, attributedEnergyJ = NULL,
+            wifiRxBytes = NULL, wifiTxBytes = NULL, mobileRxBytes = NULL, mobileTxBytes = NULL,
+            measurementQuality = 'RECOVERY_ONLY', confidence = 0.0, sourceTier = 'RECOVERY_ONLY'
+        WHERE localDate BETWEEN :startDate AND :endDate
+          AND (recoveredQuality != '' OR recoveredForegroundMs > 0 OR recoveredSessionCount > 0
+               OR recoveredAttributedMah IS NOT NULL OR recoveredAttributedEnergyJ IS NOT NULL
+               OR recoveredWifiRxBytes IS NOT NULL OR recoveredWifiTxBytes IS NOT NULL
+               OR recoveredMobileRxBytes IS NOT NULL OR recoveredMobileTxBytes IS NOT NULL)
+        """
+    )
+    suspend fun clearMeasuredAppColumnsInRangeWhereRecovered(startDate: String, endDate: String)
+
+    @Query(
+        """
+        DELETE FROM hourly_app_aggregates
+        WHERE localDate BETWEEN :startDate AND :endDate
+          AND recoveredQuality = '' AND recoveredForegroundMs = 0 AND recoveredSessionCount = 0
+          AND recoveredAttributedMah IS NULL AND recoveredAttributedEnergyJ IS NULL
+          AND recoveredWifiRxBytes IS NULL AND recoveredWifiTxBytes IS NULL
+          AND recoveredMobileRxBytes IS NULL AND recoveredMobileTxBytes IS NULL
+        """
+    )
+    suspend fun deleteEmptyAppUsageInRange(startDate: String, endDate: String)
+
+    @Transaction
+    suspend fun deleteAppUsageInRange(startDate: String, endDate: String) {
+        clearMeasuredAppColumnsInRangeWhereRecovered(startDate, endDate)
+        deleteEmptyAppUsageInRange(startDate, endDate)
+    }
 
     @Query("DELETE FROM raw_foreground_sessions WHERE localDate BETWEEN :startDate AND :endDate")
     suspend fun deleteRawForegroundInRange(startDate: String, endDate: String)
 
-    @Query("DELETE FROM hourly_device_aggregates WHERE localDate BETWEEN :startDate AND :endDate")
-    suspend fun deleteScreenTimeDeviceHourlyInRange(startDate: String, endDate: String)
+    @Query(
+        """
+        UPDATE hourly_device_aggregates
+        SET screenOnMs = 0, screenOffMs = 0, wholeDeviceDischargeMah = NULL,
+            screenOnDischargeMah = NULL, screenOffDischargeMah = NULL, appAttributedMah = NULL,
+            unallocatedMah = NULL, reconciliationAdjustmentMah = NULL, totalEnergyJ = NULL,
+            screenOffEnergyJ = NULL, wifiRxBytes = NULL, wifiTxBytes = NULL,
+            mobileRxBytes = NULL, mobileTxBytes = NULL, quality = 'RECOVERY_ONLY', confidence = 0.0
+        WHERE localDate BETWEEN :startDate AND :endDate
+          AND (recoveredQuality != '' OR recoveredScreenOnMs > 0 OR recoveredScreenOffMs > 0
+               OR recoveredWholeDeviceDischargeMah IS NOT NULL OR recoveredScreenOnDischargeMah IS NOT NULL
+               OR recoveredScreenOffDischargeMah IS NOT NULL OR recoveredTotalEnergyJ IS NOT NULL
+               OR recoveredWifiRxBytes IS NOT NULL OR recoveredWifiTxBytes IS NOT NULL
+               OR recoveredMobileRxBytes IS NOT NULL OR recoveredMobileTxBytes IS NOT NULL)
+        """
+    )
+    suspend fun clearMeasuredDeviceColumnsInRangeWhereRecovered(startDate: String, endDate: String)
+
+    @Query(
+        """
+        DELETE FROM hourly_device_aggregates
+        WHERE localDate BETWEEN :startDate AND :endDate
+          AND recoveredQuality = '' AND recoveredScreenOnMs = 0 AND recoveredScreenOffMs = 0
+          AND recoveredWholeDeviceDischargeMah IS NULL AND recoveredScreenOnDischargeMah IS NULL
+          AND recoveredScreenOffDischargeMah IS NULL AND recoveredTotalEnergyJ IS NULL
+          AND recoveredWifiRxBytes IS NULL AND recoveredWifiTxBytes IS NULL
+          AND recoveredMobileRxBytes IS NULL AND recoveredMobileTxBytes IS NULL
+        """
+    )
+    suspend fun deleteEmptyScreenTimeDeviceHourlyInRange(startDate: String, endDate: String)
+
+    @Transaction
+    suspend fun deleteScreenTimeDeviceHourlyInRange(startDate: String, endDate: String) {
+        clearMeasuredDeviceColumnsInRangeWhereRecovered(startDate, endDate)
+        deleteEmptyScreenTimeDeviceHourlyInRange(startDate, endDate)
+    }
 
     @Query("DELETE FROM daily_aggregates WHERE localDate BETWEEN :startDate AND :endDate")
     suspend fun deleteDailyAggregatesInRange(startDate: String, endDate: String)

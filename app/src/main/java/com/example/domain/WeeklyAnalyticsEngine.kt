@@ -44,7 +44,8 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): AuthoritativeDayRecord {
         val wdIdx = WeeklyCalendarUtils.weekdayIndexSatToFri(localDate, tz)
         val wdName = WeeklyCalendarUtils.WEEKDAY_NAMES_SAT_TO_FRI[wdIdx]
@@ -130,27 +131,48 @@ object WeeklyAnalyticsEngine {
         val dayCapMs = ScreenTimeReconciler.dayLengthMs(localDate, tz)
         val mHoursForDay = measuredHourlyByDate[localDate].orEmpty()
         val rHoursForDay = recoveredHourlyByDate[localDate].orEmpty()
-        val resolvedRecMs = if (includeRec) {
-            if (mHoursForDay.isNotEmpty() || rHoursForDay.isNotEmpty()) {
-                val resolved = ScreenTimeReconciler.resolveDayDisplayScreen(
-                    localDate = localDate,
-                    measuredHourlyByEpoch = mHoursForDay.associate { it.hourStartEpoch to it.screenOnMs },
-                    recoveredHourlyByEpoch = rHoursForDay.associate { it.hourStartEpoch to (it.screenOnMs to it.osScreenOnMs) },
-                    fallbackMeasuredDailyMs = measuredSotMs,
-                    fallbackRecoveredDailyMs = recSotMs,
-                    tz = tz
-                )
-                resolved.recoveredMs
-            } else {
-                recSotMs.coerceAtMost((dayCapMs - measuredSotMs).coerceAtLeast(0L))
+        val resolvedRecMs: Long
+        val displaySotMs: Long
+        val isConfirmedZeroWithConflict: Boolean
+        if (includeRec && (mHoursForDay.isNotEmpty() || rHoursForDay.isNotEmpty())) {
+            val mByEpoch = mHoursForDay.associateBy { it.hourStartEpoch }
+            val rByEpoch = rHoursForDay.associateBy { it.hourStartEpoch }
+            val allHourEpochs = (mByEpoch.keys + rByEpoch.keys)
+            val combinedRecByHour = allHourEpochs.associateWith { h ->
+                val recRow = rByEpoch[h]
+                val mRow = mByEpoch[h]
+                val recOn = (recRow?.screenOnMs ?: 0L).coerceAtLeast(0L)
+                // In v11 unified schema, osScreenOnMs (R) lives on hourly_device_aggregates as well.
+                val osCeil = maxOf(mRow?.osScreenOnMs ?: 0L, recRow?.osScreenOnMs ?: 0L).coerceAtLeast(0L)
+                recOn to osCeil
             }
-        } else 0L
-        val isConfirmedZeroWithConflict = !isToday && measuredSotMs == 0L && resolvedRecMs > 0L
-        val displaySotMs = if (isConfirmedZeroWithConflict) {
-            // Surface CONFIRMED_ZERO conflict visibly without silently overwriting the confirmed-zero status
-            0L
+            val resolved = ScreenTimeReconciler.resolveDayDisplayScreen(
+                localDate = localDate,
+                measuredHourlyByEpoch = mByEpoch.mapValues { it.value.screenOnMs },
+                recoveredHourlyByEpoch = combinedRecByHour,
+                fallbackMeasuredDailyMs = measuredSotMs,
+                fallbackRecoveredDailyMs = recSotMs,
+                tz = tz
+            )
+            resolvedRecMs = resolved.recoveredMs
+            isConfirmedZeroWithConflict = !isToday && measuredSotMs == 0L && resolvedRecMs > 0L
+            displaySotMs = if (isConfirmedZeroWithConflict) {
+                0L
+            } else {
+                val baseFullMs = (resolved.measuredMs + resolved.recoveredMs + extraSot).coerceAtMost(dayCapMs)
+                maxOf(measuredSotMs.coerceAtMost(dayCapMs), baseFullMs)
+            }
         } else {
-            (measuredSotMs + resolvedRecMs).coerceAtMost(dayCapMs)
+            resolvedRecMs = if (includeRec) {
+                recSotMs.coerceAtMost((dayCapMs - measuredSotMs).coerceAtLeast(0L))
+            } else 0L
+            isConfirmedZeroWithConflict = !isToday && measuredSotMs == 0L && resolvedRecMs > 0L
+            displaySotMs = if (isConfirmedZeroWithConflict) {
+                // Surface CONFIRMED_ZERO conflict visibly without silently overwriting the confirmed-zero status
+                0L
+            } else {
+                (measuredSotMs + resolvedRecMs).coerceAtMost(dayCapMs)
+            }
         }
         val status = when {
             isToday -> AuthoritativeDayStatus.INCOMPLETE_TODAY
@@ -174,6 +196,14 @@ object WeeklyAnalyticsEngine {
             else -> null
         }
 
+        val hiddenSysMs = hiddenSystemMsByDate[localDate]?.coerceAtLeast(0L) ?: 0L
+        val adjustedDisplaySotMs = if (hiddenSysMs > 0L) {
+            SystemAppScreenTimeFilter.subtractHiddenDuration(displaySotMs, hiddenSysMs)
+        } else displaySotMs
+        val adjustedRecSotMs = if (hiddenSysMs > 0L && resolvedRecMs > 0L && displaySotMs > 0L) {
+            resolvedRecMs.coerceAtMost(adjustedDisplaySotMs)
+        } else resolvedRecMs
+
         // Flag partial coverage for today (in-progress) or days with suspiciously tiny (<60s) total screen-on + screen-off
         val totalTrackedMs = displaySotMs + (row?.screenOffMs ?: 0L)
         val isPartial = isToday || (row != null && totalTrackedMs in 1L..59_999L && row.wholeDeviceDischargeMah == null)
@@ -184,7 +214,7 @@ object WeeklyAnalyticsEngine {
             weekdayName = wdName,
             weekdayShort = wdShort,
             status = status,
-            screenOnMs = displaySotMs,
+            screenOnMs = adjustedDisplaySotMs,
             screenOffMs = row?.screenOffMs,
             wholeDeviceDischargeMah = wholeMah,
             appAttributedMah = appMah,
@@ -195,7 +225,7 @@ object WeeklyAnalyticsEngine {
             mobileTxBytes = row?.mobileTxBytes,
             chargingSessionsCount = row?.chargingSessionsCount ?: 0,
             isPartialCoverage = isPartial,
-            recoveredScreenOnMs = resolvedRecMs,
+            recoveredScreenOnMs = adjustedRecSotMs,
             hasRecoveredConflict = isConfirmedZeroWithConflict || (includeRec && recRow?.hasConflictWithConfirmedZero == true)
         )
     }
@@ -209,7 +239,8 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): List<AuthoritativeDayRecord> {
         val dailyMap = dailyRows.associateBy { it.localDate }
         val recDates = if (displayMode == ScreenTimeDisplayMode.FULL) (recoveredDailyMap.keys + recoveredHourlyByDate.keys) else emptySet()
@@ -217,7 +248,7 @@ object WeeklyAnalyticsEngine {
             .filter { it <= todayDate }
             .sorted()
         return allDates.map { d ->
-            buildAuthoritativeDayRecord(d, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+            buildAuthoritativeDayRecord(d, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
         }.filter { it.isEligibleObservation }
     }
 
@@ -231,13 +262,14 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): WeekWindowSummary {
         val startSat = WeeklyCalendarUtils.startOfSatFriWeek(anyDateInWeek, tz)
         val endFri = WeeklyCalendarUtils.endOfSatFriWeek(startSat, tz)
         val weekDates = WeeklyCalendarUtils.datesInInclusiveRange(startSat, endFri, tz, maxDays = 7)
         val days = weekDates.map { d ->
-            buildAuthoritativeDayRecord(d, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+            buildAuthoritativeDayRecord(d, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
         }
         val currentWeekSat = WeeklyCalendarUtils.startOfSatFriWeek(todayDate, tz)
         val isCurrentWeek = startSat == currentWeekSat
@@ -308,11 +340,12 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): WeeklyOverviewSnapshot {
-        val week = buildWeekWindowSummary(selectedWeekStart, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+        val week = buildWeekWindowSummary(selectedWeekStart, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
         val prevSat = WeeklyCalendarUtils.shiftLocalDate(week.weekStartDate, -7, tz)
-        val prevWeek = buildWeekWindowSummary(prevSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+        val prevWeek = buildWeekWindowSummary(prevSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
 
         val eligible = week.days.filter { it.isEligibleObservation }
         val highest = eligible.maxByOrNull { it.screenOnMs ?: -1L }
@@ -500,9 +533,10 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): Triple<String, String, DurationDistributionResult> {
-        val allEligible = buildAllEligibleHistoricalDays(dailyMap.values.toList(), trackingEvidenceDates, todayDate, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+        val allEligible = buildAllEligibleHistoricalDays(dailyMap.values.toList(), trackingEvidenceDates, todayDate, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
         val (startDate, endDate) = resolveIndependentDistributionRange(filter, customStart, customEnd, allEligible, todayDate, tz)
 
         val scopedEligible = allEligible.filter { it.localDate in startDate..endDate }
@@ -646,14 +680,15 @@ object WeeklyAnalyticsEngine {
         recoveredDailyMap: Map<String, com.example.data.db.RecoveredDailyScreenEntity> = emptyMap(),
         displayMode: ScreenTimeDisplayMode = ScreenTimeDisplayMode.COMPLETE,
         measuredHourlyByDate: Map<String, List<com.example.data.db.HourlyDeviceAggregateEntity>> = emptyMap(),
-        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap()
+        recoveredHourlyByDate: Map<String, List<com.example.data.db.RecoveredHourlyDeviceScreenEntity>> = emptyMap(),
+        hiddenSystemMsByDate: Map<String, Long> = emptyMap()
     ): WeeklyComparisonSnapshot {
         val targetSat = WeeklyCalendarUtils.startOfSatFriWeek(targetWeekStart, tz)
         val baseSat = baselineWeekStart?.let { WeeklyCalendarUtils.startOfSatFriWeek(it, tz) }
             ?: WeeklyCalendarUtils.shiftLocalDate(targetSat, -7, tz)
 
-        val targetWeek = buildWeekWindowSummary(targetSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
-        val baselineWeek = buildWeekWindowSummary(baseSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+        val targetWeek = buildWeekWindowSummary(targetSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
+        val baselineWeek = buildWeekWindowSummary(baseSat, todayDate, dailyMap, trackingEvidenceDates, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
 
         val actualTotalDiff = if (targetWeek.eligibleDaysCount > 0 && baselineWeek.eligibleDaysCount > 0) {
             targetWeek.totalScreenOnMs - baselineWeek.totalScreenOnMs
@@ -672,7 +707,7 @@ object WeeklyAnalyticsEngine {
         val matched = computeMatchedWeekComparison(targetWeek, baselineWeek)
 
         // All historical eligible days (strictly excluding targetWeek dates when computing weekday Z-scores / fences!)
-        val allEligible = buildAllEligibleHistoricalDays(dailyMap.values.toList(), trackingEvidenceDates, todayDate, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate)
+        val allEligible = buildAllEligibleHistoricalDays(dailyMap.values.toList(), trackingEvidenceDates, todayDate, liveToday, tz, recoveredDailyMap, displayMode, measuredHourlyByDate, recoveredHourlyByDate, hiddenSystemMsByDate)
         val targetWeekDateSet = targetWeek.days.map { it.localDate }.toSet()
 
         val weekdayPairs = (0..6).map { idx ->

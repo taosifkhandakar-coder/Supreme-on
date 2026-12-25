@@ -87,6 +87,10 @@ fun SettingsScreen(
     val recoveryRunState by viewModel.recoveryRunState.collectAsStateWithLifecycle()
     val estimationStatus by viewModel.estimationStatus.collectAsStateWithLifecycle()
     val estimationRunning by viewModel.estimationRunning.collectAsStateWithLifecycle()
+    val repairRunning by viewModel.repairRunning.collectAsStateWithLifecycle()
+    val lastRepairSummary by viewModel.lastRepairSummary.collectAsStateWithLifecycle()
+    val sealStatus by viewModel.sealStatus.collectAsStateWithLifecycle()
+    val sealingRunning by viewModel.sealingRunning.collectAsStateWithLifecycle()
     val health by viewModel.monitoringHealth.collectAsStateWithLifecycle()
     val todayCounters by viewModel.todayCounters.collectAsStateWithLifecycle()
     val recTodayDev by viewModel.recoveredHourlyDeviceForToday.collectAsStateWithLifecycle()
@@ -128,6 +132,7 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadStorageStats()
+        viewModel.refreshSealStatus()
     }
 
     val dailyCsvLauncher = rememberLauncherForActivityResult(
@@ -283,7 +288,14 @@ fun SettingsScreen(
                         onSelectMode = viewModel::setScreenTimeDisplayMode,
                         onRunRecovery = viewModel::triggerManualScreenTimeRecovery,
                         onTogglePreInstall = viewModel::setIncludePreInstallHistory,
+                        onToggleHideSystemApps = viewModel::setHideSystemAppsScreenTime,
                         onRecalculateEstimates = { viewModel.recalculateEstimatesNow() },
+                        repairRunning = repairRunning,
+                        lastRepairSummary = lastRepairSummary,
+                        onRepairLast7Days = { viewModel.repairLastSevenDays() },
+                        sealStatus = sealStatus,
+                        sealingRunning = sealingRunning,
+                        onSealOldDataNow = { viewModel.sealOlderThanTenDaysNow() },
                         onOpenUsageAccess = onOpenPermissionWizard,
                         onShowHelp = { showRecoveryHelp = true }
                     )
@@ -318,7 +330,10 @@ fun SettingsScreen(
                         onExportUsbCsv = { usbCsvLauncher.launch("supreme_on_usb_charging_${TimeAndFormatUtils.todayLocalDate()}.csv") },
                         onCreateZipBackup = { zipBackupLauncher.launch("supreme_on_backup_${TimeAndFormatUtils.todayLocalDate()}.zip") },
                         onRestoreZip = { zipRestoreLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
-                        onOpenReport = { inspectedReport = it }
+                        onOpenReport = { inspectedReport = it },
+                        repairRunning = repairRunning,
+                        lastRepairSummary = lastRepairSummary,
+                        onRepairHistoricalData = { viewModel.repairLastSevenDays() }
                     )
 
                     SettingsPage.DELETE_RESET -> DeleteResetCategoryPage(

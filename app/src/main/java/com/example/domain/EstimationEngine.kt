@@ -756,8 +756,10 @@ object EstimationEngine {
             val remainingDevOnMs = (hourLen - measuredOn).coerceAtLeast(0L)
             val recDevOnMs = (hDev?.screenOnMs ?: 0L).coerceIn(0L, remainingDevOnMs)
             val osCeilMs = (hDev?.osScreenOnMs ?: 0L).coerceIn(0L, hourLen)
-            val effectiveFullScreenOnMs = if (hDev != null || measuredOn > 0L) {
-                maxOf(measuredOn + recDevOnMs, osCeilMs).coerceIn(0L, hourLen)
+            val effectiveFullScreenOnMs = if (osCeilMs > 0L) {
+                maxOf(measuredOn, osCeilMs).coerceIn(0L, hourLen)
+            } else if (hDev != null || measuredOn > 0L) {
+                (measuredOn + recDevOnMs).coerceIn(0L, hourLen)
             } else {
                 hourLen
             }

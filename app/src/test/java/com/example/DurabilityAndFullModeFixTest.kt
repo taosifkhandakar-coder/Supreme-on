@@ -268,10 +268,10 @@ class DurabilityAndFullModeFixTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. 10-day raw session retention vs 24h raw battery sample retention
+    // 3. 10-day raw retention for sessions AND raw battery samples
     // -------------------------------------------------------------------------
     @Test
-    fun retentionSplit_keeps5DaySessions_deletes11DaySessionsAfterLedgerFlush_andDeletes30hBatterySamples() = runTest {
+    fun retentionSplit_keeps5DaySessions_deletes11DaySessionsAfterLedgerFlush_andRetains10DayBatterySamples() = runTest {
         val nowMs = localHourEpoch(2026, 12, 20, 12)
         val oldSessionHour = nowMs - 11 * oneDayMs
         val recentSessionHour = nowMs - 5 * oneDayMs
@@ -311,10 +311,10 @@ class DurabilityAndFullModeFixTest {
 
         val oldSid = db.batteryDao().insertSession(
             BatterySessionEntity(
-                sessionType = "DISCHARGING", startTime = nowMs - 36 * oneHourMs, endTime = nowMs - 30 * oneHourMs,
-                localDate = TimeAndFormatUtils.formatLocalDate(nowMs - 36 * oneHourMs),
+                sessionType = "DISCHARGING", startTime = nowMs - 11 * oneDayMs - oneHourMs, endTime = nowMs - 11 * oneDayMs,
+                localDate = TimeAndFormatUtils.formatLocalDate(nowMs - 11 * oneDayMs),
                 initialPct = 90, finalPct = 80, initialChargeMah = null, finalChargeMah = null, deltaMah = 400.0,
-                durationMs = 6 * oneHourMs, activeDurationMs = 6 * oneHourMs, screenOnMs = 0L, screenOffMs = 0L,
+                durationMs = oneHourMs, activeDurationMs = oneHourMs, screenOnMs = 0L, screenOffMs = 0L,
                 screenOnMah = null, screenOffMah = null, screenOnEnergyJ = null, screenOffEnergyJ = null,
                 powerSource = PowerSources.BATTERY, avgCurrentMa = null, avgPowerW = null,
                 minPowerW = null, maxPowerW = null, screenOnMinPowerW = null, screenOnAvgPowerW = null,
@@ -325,24 +325,32 @@ class DurabilityAndFullModeFixTest {
         )
         val recentSid = db.batteryDao().insertSession(
             BatterySessionEntity(
-                sessionType = "DISCHARGING", startTime = nowMs - 16 * oneHourMs, endTime = nowMs - 12 * oneHourMs,
-                localDate = TimeAndFormatUtils.formatLocalDate(nowMs - 16 * oneHourMs),
+                sessionType = "DISCHARGING", startTime = nowMs - 32 * oneHourMs, endTime = nowMs - 12 * oneHourMs,
+                localDate = TimeAndFormatUtils.formatLocalDate(nowMs - 32 * oneHourMs),
                 initialPct = 80, finalPct = 50, initialChargeMah = null, finalChargeMah = null, deltaMah = 1000.0,
-                durationMs = 4 * oneHourMs, activeDurationMs = 4 * oneHourMs, screenOnMs = 0L, screenOffMs = 0L,
+                durationMs = 20 * oneHourMs, activeDurationMs = 20 * oneHourMs, screenOnMs = 0L, screenOffMs = 0L,
                 screenOnMah = null, screenOffMah = null, screenOnEnergyJ = null, screenOffEnergyJ = null,
                 powerSource = PowerSources.BATTERY, avgCurrentMa = null, avgPowerW = null,
                 minPowerW = null, maxPowerW = null, screenOnMinPowerW = null, screenOnAvgPowerW = null,
                 screenOnMaxPowerW = null, screenOffMinPowerW = null, screenOffAvgPowerW = null, screenOffMaxPowerW = null,
-                totalEnergyJ = null, avgTempC = null, sampleCount = 1, isFinalized = true,
+                totalEnergyJ = null, avgTempC = null, sampleCount = 2, isFinalized = true,
                 compressedProfileJson = "[]"
             )
         )
         db.batteryDao().insertSample(
             RawBatterySampleEntity(
-                sessionId = oldSid, timestamp = nowMs - 30 * oneHourMs, levelPct = 85,
+                sessionId = oldSid, timestamp = nowMs - 11 * oneDayMs, levelPct = 85,
                 chargeCounterUah = null, currentMicroAmps = null, voltageMv = 3900, powerWatts = null,
                 tempTenthsC = 300, isCharging = false, powerSource = PowerSources.BATTERY,
                 isScreenOn = true, foregroundPackage = "com.old.app"
+            )
+        )
+        db.batteryDao().insertSample(
+            RawBatterySampleEntity(
+                sessionId = recentSid, timestamp = nowMs - 30 * oneHourMs, levelPct = 75,
+                chargeCounterUah = null, currentMicroAmps = null, voltageMv = 3880, powerWatts = null,
+                tempTenthsC = 300, isCharging = false, powerSource = PowerSources.BATTERY,
+                isScreenOn = true, foregroundPackage = "com.recent.app"
             )
         )
         db.batteryDao().insertSample(
@@ -355,11 +363,11 @@ class DurabilityAndFullModeFixTest {
         )
 
         val deletedTotal = engine.runSafe24HourCleanup(nowMs = nowMs)
-        // Expected deleted: 1 old fg + 1 old screen + 1 old battery sample = 3
+        // Expected deleted: 1 old fg + 1 old screen + 1 11-day battery sample = 3; 30h & 12h samples retained
         assertEquals(3, deletedTotal)
         assertEquals(1, db.usageDao().countRawForegroundSessions())
         assertEquals(1, db.usageDao().countRawScreenSessions())
-        assertEquals(1, db.batteryDao().getAllRawBatterySamplesSync().size)
+        assertEquals(2, db.batteryDao().getAllRawBatterySamplesSync().size)
         // Coverage ledger MUST have been flushed before deleting the 11-day-old raw sessions
         val ledger = db.recoveredScreenDao().getCoverageHour(oldSessionHour)
         assertTrue(ledger != null && ledger.hasMeasuredAppCoverage && ledger.hasMeasuredDeviceCoverage)

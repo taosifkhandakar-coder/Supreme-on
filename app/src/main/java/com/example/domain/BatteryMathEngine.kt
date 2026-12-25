@@ -970,26 +970,32 @@ object BatteryMathEngine {
         val totalMah = session.deltaMah?.takeIf { it.isFinite() && it >= 0.0 }
         val profilePoints = decompressSessionProfile(session.compressedProfileJson)
 
+        // Boundary-delta screen-off reservations and unavailable flags apply strictly to DISCHARGING sessions.
+        // Charging sessions stay actively sampled while screen is off, so always derive their split from
+        // measured samples / compressed profile / power weights (also repairing legacy corrupted sessions).
+        val effectiveBoundaryOffMah = if (isCharging) null else session.boundaryScreenOffMah
+        val effectiveOffUnavailable = if (isCharging) false else session.screenOffMahUnavailable
+
         // Derive Screen-On vs Screen-Off mAh proportions cleanly from stored fields, profile, or power weights
         val (resolvedOnMah, resolvedOffMah) = when {
             activeOnMs == 0L && activeOffMs == 0L -> null to null
             totalMah != null && totalMah <= 0.0 -> {
                 (if (activeOnMs > 0L) 0.0 else null) to (if (activeOffMs > 0L) 0.0 else null)
             }
-            // Explicit boundary screen-OFF unavailable: keep OFF null and NEVER shift OFF drain into screen-ON.
-            session.screenOffMahUnavailable -> {
+            // Explicit boundary screen-OFF unavailable (discharging only): keep OFF null and NEVER shift OFF drain into screen-ON.
+            effectiveOffUnavailable -> {
                 val safeOn = session.screenOnMah?.takeIf { it >= 0.0 }?.let { stored ->
                     if (totalMah != null) minOf(stored, totalMah) else stored
                 }
                 safeOn to null
             }
-            // Explicit reserved boundary screen-OFF mAh: preserve exact boundary delta & prevent double-counting.
-            session.boundaryScreenOffMah != null -> {
+            // Explicit reserved boundary screen-OFF mAh (discharging only): preserve exact boundary delta & prevent double-counting.
+            effectiveBoundaryOffMah != null -> {
                 resolveSessionBoundaryMahSplit(
                     totalSessionMah = totalMah,
                     sampleScreenOnMah = session.screenOnMah,
                     sampleScreenOffMah = null,
-                    boundaryScreenOffMah = session.boundaryScreenOffMah,
+                    boundaryScreenOffMah = effectiveBoundaryOffMah,
                     screenOffMahUnavailable = false
                 )
             }
@@ -1090,6 +1096,39 @@ object BatteryMathEngine {
         val screenOnAvgW = session.screenOnAvgPowerW ?: computeAveragePowerWatts(session.screenOnEnergyJ, activeOnMs)
         val screenOffAvgW = session.screenOffAvgPowerW ?: computeAveragePowerWatts(session.screenOffEnergyJ, activeOffMs)
 
+        // Restore missing charging screen-off/on energy strictly from measured total/avg power when legacy columns were cleared.
+        val resolvedOnEnergyJ = session.screenOnEnergyJ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: if (isCharging && activeOnMs > 0L) {
+                session.screenOnAvgPowerW?.takeIf { it.isFinite() && it > 0.0 }?.let { it * (activeOnMs / 1000.0) }
+            } else null
+        val resolvedOffEnergyJ = when {
+            effectiveOffUnavailable -> null
+            session.screenOffEnergyJ != null && session.screenOffEnergyJ.isFinite() && session.screenOffEnergyJ >= 0.0 ->
+                session.screenOffEnergyJ
+            isCharging && activeOffMs > 0L -> {
+                val totalE = session.totalEnergyJ?.takeIf { it.isFinite() && it > 0.0 }
+                val onE = resolvedOnEnergyJ?.takeIf { it >= 0.0 }
+                val remainingE = if (totalE != null && onE != null) (totalE - onE).takeIf { it >= 0.0 } else null
+                val fromAvgPower = session.screenOffAvgPowerW?.takeIf { it.isFinite() && it > 0.0 }?.let { avgW ->
+                    val raw = avgW * (activeOffMs / 1000.0)
+                    if (totalE != null) raw.coerceAtMost(totalE) else raw
+                }
+                val fromProfile = if (profilePoints.size >= 2) {
+                    var pOffE = 0.0
+                    for (i in 1 until profilePoints.size) {
+                        val p0 = profilePoints[i - 1]
+                        val p1 = profilePoints[i]
+                        val dtSec = (p1.relSec - p0.relSec).coerceIn(0L, 120L)
+                        if (dtSec <= 0L || p0.screenOn) continue
+                        pOffE += 0.5 * (abs(p0.powerW) + abs(p1.powerW)) * dtSec
+                    }
+                    pOffE.takeIf { it > 0.0 }
+                } else null
+                remainingE ?: fromProfile ?: fromAvgPower
+            }
+            else -> session.screenOffEnergyJ
+        }
+
         val validProfileTemps = profilePoints.map { it.tempC }.filter { it > -40.0 && it < 120.0 }
         val validProfileVolts = profilePoints.map { it.voltageV }.filter { it in 2.0..6.0 }
         val peakCurrentMa = profilePoints.maxOfOrNull { abs(it.currentMa) }?.takeIf { it > 0.0 }
@@ -1105,13 +1144,13 @@ object BatteryMathEngine {
             screenOnRateMahPerHr = screenOnRateMahPerHr,
             screenOnRatePctPerHr = screenOnRatePctPerHr,
             screenOnAvgPowerW = screenOnAvgW,
-            screenOnEnergyJ = session.screenOnEnergyJ,
+            screenOnEnergyJ = resolvedOnEnergyJ,
             screenOffMs = activeOffMs,
             screenOffMah = resolvedOffMah,
             screenOffRateMahPerHr = screenOffRateMahPerHr,
             screenOffRatePctPerHr = screenOffRatePctPerHr,
             screenOffAvgPowerW = screenOffAvgW,
-            screenOffEnergyJ = session.screenOffEnergyJ,
+            screenOffEnergyJ = resolvedOffEnergyJ,
             minTempC = validProfileTemps.minOrNull(),
             maxTempC = validProfileTemps.maxOrNull(),
             minVoltageV = validProfileVolts.minOrNull(),

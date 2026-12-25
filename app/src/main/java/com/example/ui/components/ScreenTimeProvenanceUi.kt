@@ -878,7 +878,9 @@ fun ScreenTimeRecoveryCard(
     onTogglePreInstall: (Boolean) -> Unit,
     onOpenUsageAccess: () -> Unit,
     onShowHelp: () -> Unit,
-    dailyDiagnosticsSummary: String? = null
+    dailyDiagnosticsSummary: String? = null,
+    hideSystemAppsScreenTime: Boolean = true,
+    onToggleHideSystemApps: (Boolean) -> Unit = {}
 ) {
     val tc = LocalTelemetryColors.current
 
@@ -940,6 +942,27 @@ fun ScreenTimeRecoveryCard(
                 checked = includePreInstallHistory,
                 onCheckedChange = onTogglePreInstall,
                 modifier = Modifier.testTag("include_pre_install_switch")
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text("Hide system apps from screen time", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "Exclude Settings, System Launcher, Package Installer, and OS components from screen-time totals and analysis so they match system reports (default ON).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tc.textMuted
+                )
+            }
+            Switch(
+                checked = hideSystemAppsScreenTime,
+                onCheckedChange = onToggleHideSystemApps,
+                modifier = Modifier.testTag("hide_system_apps_switch")
             )
         }
 

@@ -102,6 +102,192 @@ class InsightsAndAllCategoryRankingTest {
     }
 
     @Test
+    fun `11-category ranking requires 10m foreground on battery and lists unranked apps after ranked descending`() {
+        val tenMinMs = 600_000L
+        val rows = listOf(
+            // Qualified (#1 by FG time among qualified, even though chargingSpike has more total FG)
+            AppUsageSummaryRow(
+                packageName = "com.qualified.high",
+                appName = "Qualified High",
+                isSystemApp = false,
+                totalForegroundMs = 20 * 60_000L,
+                onBatteryForegroundMs = 15 * 60_000L,
+                chargingForegroundMs = 5 * 60_000L,
+                sessionCount = 4,
+                launchCount = 4,
+                attributedMah = 150.0,
+                attributedEnergyJ = 2_000.0,
+                wifiRxBytes = 20_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            ),
+            // Exactly 10m on battery -> QUALIFIED (#2)
+            AppUsageSummaryRow(
+                packageName = "com.qualified.exact10m",
+                appName = "Exact 10m",
+                isSystemApp = false,
+                totalForegroundMs = tenMinMs,
+                onBatteryForegroundMs = tenMinMs,
+                chargingForegroundMs = 0L,
+                sessionCount = 2,
+                launchCount = 2,
+                attributedMah = 50.0,
+                attributedEnergyJ = 600.0,
+                wifiRxBytes = 5_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            ),
+            // 5m on battery + 55m charging = 60m total FG (higher FG & higher power spike, MUST be unranked!)
+            AppUsageSummaryRow(
+                packageName = "com.unranked.highvalue",
+                appName = "Unranked Charging Heavy",
+                isSystemApp = false,
+                totalForegroundMs = 60 * 60_000L,
+                onBatteryForegroundMs = 5 * 60_000L,
+                chargingForegroundMs = 55 * 60_000L,
+                sessionCount = 20,
+                launchCount = 20,
+                attributedMah = 200.0,
+                attributedEnergyJ = 3_000.0,
+                wifiRxBytes = 50_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 10_000_000L,
+                mobileTxBytes = 0L
+            ),
+            // 9m 59.999s on battery -> JUST BELOW threshold, MUST be unranked!
+            AppUsageSummaryRow(
+                packageName = "com.unranked.almost",
+                appName = "Almost 10m",
+                isSystemApp = false,
+                totalForegroundMs = tenMinMs - 1L,
+                onBatteryForegroundMs = tenMinMs - 1L,
+                chargingForegroundMs = 0L,
+                sessionCount = 3,
+                launchCount = 3,
+                attributedMah = 40.0,
+                attributedEnergyJ = 500.0,
+                wifiRxBytes = 8_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            ),
+            // 2m on battery -> smallest unranked
+            AppUsageSummaryRow(
+                packageName = "com.unranked.low",
+                appName = "Unranked Low",
+                isSystemApp = false,
+                totalForegroundMs = 2 * 60_000L,
+                onBatteryForegroundMs = 2 * 60_000L,
+                chargingForegroundMs = 0L,
+                sessionCount = 1,
+                launchCount = 1,
+                attributedMah = 10.0,
+                attributedEnergyJ = 100.0,
+                wifiRxBytes = 1_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            )
+        )
+
+        // Check ALL 11 categories in leaderboard: ranked first (#1, #2), then unranked desc with rank = null
+        AppCategoryRankId.entries.forEach { cat ->
+            val lb = ResourceRankingEngine.computeCategoryLeaderboard(
+                category = cat,
+                period = RankingPeriod.ALL_TIME,
+                rows = rows,
+                coefficients = ResourceScoringCoefficients.defaults(),
+                effectiveCapacityMah = 4000.0,
+                includeSystemApps = true
+            )
+            val ranked = lb.apps.filter { it.isRanked }
+            val unranked = lb.apps.filter { !it.isRanked }
+            assertEquals(cat.name, ranked.size, lb.rankedCount)
+            assertEquals(cat.name, unranked.size, lb.unrankedCount)
+            assertEquals(cat.name, ranked + unranked, lb.apps) // ranked strictly precede unranked
+            ranked.forEachIndexed { idx, entry ->
+                assertEquals(cat.name, idx + 1, entry.rank)
+                assertTrue(cat.name, entry.onBatteryForegroundMs >= tenMinMs)
+            }
+            unranked.forEach { entry ->
+                assertNull(cat.name, entry.rank)
+                assertTrue(cat.name, entry.onBatteryForegroundMs < tenMinMs)
+                assertTrue(cat.name, entry.relativeFraction in 0f..1f)
+            }
+            // Verify descending order within ranked and within unranked
+            for (i in 0 until ranked.size - 1) {
+                assertTrue(cat.name, ranked[i].rawValue >= ranked[i + 1].rawValue)
+            }
+            for (i in 0 until unranked.size - 1) {
+                assertTrue(cat.name, unranked[i].rawValue >= unranked[i + 1].rawValue)
+            }
+        }
+
+        // Verify exact ordering for FOREGROUND_TIME leaderboard
+        val fgLb = ResourceRankingEngine.computeCategoryLeaderboard(
+            category = AppCategoryRankId.FOREGROUND_TIME,
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            includeSystemApps = true
+        )
+        assertEquals(2, fgLb.rankedCount)
+        assertEquals(3, fgLb.unrankedCount)
+        assertEquals(
+            listOf(
+                "com.qualified.high",
+                "com.qualified.exact10m",
+                "com.unranked.highvalue", // 60m > 9m59s > 2m within unranked!
+                "com.unranked.almost",
+                "com.unranked.low"
+            ),
+            fgLb.apps.map { it.packageName }
+        )
+
+        // Verify AppDetail snapshot for the unranked charging-heavy app: unranked in ALL 11 categories
+        val unrankedSnap = ResourceRankingEngine.computeAllCategoryRankingsForApp(
+            targetPackageName = "com.unranked.highvalue",
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            includeSystemApps = true
+        )
+        assertFalse(unrankedSnap.isQualifiedForRanking)
+        assertEquals(2, unrankedSnap.totalQualifiedApps)
+        assertEquals(3, unrankedSnap.totalUnrankedApps)
+        assertEquals(11, unrankedSnap.items.size)
+        unrankedSnap.items.forEach { item ->
+            assertNull(item.category.name, item.rank)
+            assertTrue(item.category.name, item.belowOnBatteryThreshold)
+        }
+        assertEquals(2, unrankedSnap.items.first { it.category == AppCategoryRankId.FOREGROUND_TIME }.totalRanked)
+        assertEquals(0, unrankedSnap.items.first { it.category == AppCategoryRankId.NETWORK_MOBILE }.totalRanked)
+        assertEquals(1, unrankedSnap.items.first { it.category == AppCategoryRankId.NETWORK_MOBILE }.totalUnranked)
+        assertNotNull(unrankedSnap.items.first { it.category == AppCategoryRankId.FOREGROUND_TIME }.sharePct)
+
+        // When NO app qualifies, rankedCount is 0 and all active apps are unranked descending
+        val noneQualifiedLb = ResourceRankingEngine.computeCategoryLeaderboard(
+            category = AppCategoryRankId.FOREGROUND_TIME,
+            period = RankingPeriod.ALL_TIME,
+            rows = rows.filter { it.onBatteryForegroundMs < tenMinMs },
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            includeSystemApps = true
+        )
+        assertEquals(0, noneQualifiedLb.rankedCount)
+        assertEquals(3, noneQualifiedLb.unrankedCount)
+        assertEquals(
+            listOf("com.unranked.highvalue", "com.unranked.almost", "com.unranked.low"),
+            noneQualifiedLb.apps.map { it.packageName }
+        )
+        assertTrue(noneQualifiedLb.apps.all { !it.isRanked && it.rank == null })
+    }
+
+    @Test
     fun `computeAppDetailedInsights computes streaks, consistency, 14d points, and efficiency`() {
         fun hourRow(date: String, hour: Int, fgMs: Long, mah: Double, net: Long) = HourlyAppAggregateEntity(
             packageName = "com.demo",
@@ -349,5 +535,95 @@ class InsightsAndAllCategoryRankingTest {
         assertEquals(4 * hr, customPartial.entries[1].averageMs) // Mon Dec 07
         assertTrue(customPartial.entries[1].isHighestAverage)
         assertNull(customPartial.entries[3].averageMs) // Wed excluded
+    }
+
+    @Test
+    fun `custom minOnBatteryForegroundMs adjusts ranked qualification and persists in SettingsBackupCodec`() {
+        val min = 60_000L
+        val rows = listOf(
+            AppUsageSummaryRow(
+                packageName = "com.twenty",
+                appName = "TwentyMin",
+                isSystemApp = false,
+                totalForegroundMs = 20 * min,
+                onBatteryForegroundMs = 20 * min,
+                chargingForegroundMs = 0L,
+                sessionCount = 4,
+                launchCount = 4,
+                attributedMah = 80.0,
+                attributedEnergyJ = 1100.0,
+                wifiRxBytes = 10_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            ),
+            AppUsageSummaryRow(
+                packageName = "com.five",
+                appName = "FiveMin",
+                isSystemApp = false,
+                totalForegroundMs = 5 * min,
+                onBatteryForegroundMs = 5 * min,
+                chargingForegroundMs = 0L,
+                sessionCount = 2,
+                launchCount = 2,
+                attributedMah = 25.0,
+                attributedEnergyJ = 350.0,
+                wifiRxBytes = 2_000_000L,
+                wifiTxBytes = 0L,
+                mobileRxBytes = 0L,
+                mobileTxBytes = 0L
+            )
+        )
+
+        // Default 10m: only 20m app qualifies
+        val lb10 = ResourceRankingEngine.computeCategoryLeaderboard(
+            category = AppCategoryRankId.FOREGROUND_TIME,
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            minOnBatteryForegroundMs = 10 * min
+        )
+        assertEquals(1, lb10.rankedCount)
+        assertEquals(1, lb10.unrankedCount)
+        assertEquals(10 * min, lb10.minOnBatteryForegroundMs)
+
+        // Custom 5m: both qualify
+        val lb5 = ResourceRankingEngine.computeCategoryLeaderboard(
+            category = AppCategoryRankId.FOREGROUND_TIME,
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            minOnBatteryForegroundMs = 5 * min
+        )
+        assertEquals(2, lb5.rankedCount)
+        assertEquals(0, lb5.unrankedCount)
+        assertEquals(5 * min, lb5.minOnBatteryForegroundMs)
+
+        // Custom 0m: all active apps qualify
+        val snap0 = ResourceRankingEngine.computeAllCategoryRankingsForApp(
+            targetPackageName = "com.five",
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            minOnBatteryForegroundMs = 0L
+        )
+        assertTrue(snap0.isQualifiedForRanking)
+        assertEquals(2, snap0.totalQualifiedApps)
+        assertEquals(0L, snap0.minOnBatteryForegroundMs)
+
+        // Custom 30m: neither qualifies
+        val lb30 = ResourceRankingEngine.computeCategoryLeaderboard(
+            category = AppCategoryRankId.FOREGROUND_TIME,
+            period = RankingPeriod.ALL_TIME,
+            rows = rows,
+            coefficients = ResourceScoringCoefficients.defaults(),
+            effectiveCapacityMah = 4000.0,
+            minOnBatteryForegroundMs = 30 * min
+        )
+        assertEquals(0, lb30.rankedCount)
+        assertEquals(2, lb30.unrankedCount)
     }
 }

@@ -100,6 +100,8 @@ data class BackupDataset(
             monitoringSessionAppUsage.size +
             monitoringIntervalAppUsage.size +
             measuredCoverageHours.size +
+            recoveredCoverageHours.size +
+            recoveredAppCoverageHours.size +
             recoveredHourlyAppScreen.size +
             recoveredHourlyDeviceScreen.size +
             recoveredDailyScreen.size +
@@ -296,14 +298,24 @@ object IntelligentBackupMergeEngine {
     fun planMerge(
         existing: BackupDataset,
         incoming: BackupDataset,
-        sealedUntilEpochMs: Long = 0L
+        sealedUntilEpochMs: Long = 0L,
+        includeUnsealedRecovered: Boolean = true,
+        unsealedRecoveredCutoffMs: Long = 0L
     ): MergePlan {
         fun isSealedHour(hourStart: Long): Boolean =
             sealedUntilEpochMs > 0L && hourStart < sealedUntilEpochMs
+        val effectiveUnsealedExcludeCutoffMs: Long = maxOf(sealedUntilEpochMs, unsealedRecoveredCutoffMs)
+        fun isProtectedFromUnsealedWipe(hourStart: Long): Boolean =
+            isSealedHour(hourStart) || (effectiveUnsealedExcludeCutoffMs > 0L && hourStart < effectiveUnsealedExcludeCutoffMs)
         val sealedDateBoundary: String? = if (sealedUntilEpochMs > 0L) {
             TimeAndFormatUtils.formatLocalDate(sealedUntilEpochMs)
         } else {
             null
+        }
+        val protectedDateBoundary: String? = if (effectiveUnsealedExcludeCutoffMs > 0L) {
+            TimeAndFormatUtils.formatLocalDate(effectiveUnsealedExcludeCutoffMs)
+        } else {
+            sealedDateBoundary
         }
         val categories = mutableListOf<RestoreCategorySummary>()
         val datesWithNewHourly = mutableSetOf<String>()
@@ -813,6 +825,7 @@ object IntelligentBackupMergeEngine {
 
         for (fg in incoming.rawForegroundSessions.sortedBy { it.startTime }) {
             val valid = fg.packageName.isNotBlank() &&
+                !com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(fg.packageName) &&
                 fg.startTime > 0L &&
                 fg.endTime > fg.startTime &&
                 isValidLocalDate(fg.localDate) &&
@@ -1819,6 +1832,38 @@ object IntelligentBackupMergeEngine {
                 }
             }
         }
+        // Legacy backup compatibility: if a measured hourly device row is imported with screenOnMs > 0
+        // and NO measured_coverage_hours entry exists (in either existing DB or incoming backup),
+        // record an explicit durationOnly = true marker with EMPTY interval strings.
+        // Never fabricate measured timestamps; this forces conservative max(measured, OS) reconciliation.
+        val knownCoverageHours = mutableSetOf<Long>()
+        existingCoverageByHour.keys.forEach { knownCoverageHours.add(it) }
+        coverageToUpsert.forEach { knownCoverageHours.add(it.hourStartEpoch) }
+        val measuredAppByHourForLegacy = hourlyAppToInsert.groupBy { it.hourStartEpoch }
+        for (hd in hourlyDevToInsert) {
+            if (hd.screenOnMs > 0L && hd.hourStartEpoch !in knownCoverageHours) {
+                val mAppMs = measuredAppByHourForLegacy[hd.hourStartEpoch]?.sumOf { it.totalForegroundMs } ?: 0L
+                coverageToUpsert.add(
+                    MeasuredCoverageHourEntity(
+                        hourStartEpoch = hd.hourStartEpoch,
+                        localDate = hd.localDate,
+                        measuredAppIntervalsCompact = "",
+                        measuredScreenIntervalsCompact = "",
+                        measuredAppMs = mAppMs,
+                        measuredScreenOnMs = hd.screenOnMs,
+                        hasMeasuredDeviceCoverage = true,
+                        hasMeasuredAppCoverage = mAppMs > 0L,
+                        durationOnly = true,
+                        updatedAtMs = hd.updatedAtMs
+                    )
+                )
+                knownCoverageHours.add(hd.hourStartEpoch)
+            }
+        }
+        val effectiveCoverageByHour = existingCoverageByHour.toMutableMap()
+        for (cov in coverageToUpsert) {
+            effectiveCoverageByHour[cov.hourStartEpoch] = cov
+        }
         if (incoming.measuredCoverageHours.isNotEmpty()) {
             categories.add(
                 RestoreCategorySummary(
@@ -1888,18 +1933,186 @@ object IntelligentBackupMergeEngine {
             }
         }
 
-        // --- Recovered Screen-Time Tables (preserve provenance & metrics; never overwrite existing/sealed) ---
-        val existingRecAppKeys = existing.recoveredHourlyAppScreen.mapTo(mutableSetOf()) { it.packageName to it.hourStartEpoch }
+        // --- Recovered Screen-Time Tables (interval/duration union on unsealed 10-day window; never overwrite sealed) ---
+        val existingRecAppByKey = existing.recoveredHourlyAppScreen.associateBy { it.packageName to it.hourStartEpoch }
+        val incomingRecAppCovByKey = incoming.recoveredAppCoverageHours.associateBy { it.packageName to it.hourStartEpoch }
+        val measuredAppSumByHour = mutableMapOf<Long, Long>()
+        for (ha in existing.hourlyAppAggregates) {
+            measuredAppSumByHour[ha.hourStartEpoch] = (measuredAppSumByHour[ha.hourStartEpoch] ?: 0L) + ha.totalForegroundMs
+        }
+        for (ha in hourlyAppToInsert) {
+            // Rebuilt/new measured rows override existing total for that package/hour if present
+            val prevForPkg = existingHourlyAppByHour[ha.hourStartEpoch]
+                ?.firstOrNull { it.packageName == ha.packageName }?.totalForegroundMs ?: 0L
+            val cur = measuredAppSumByHour[ha.hourStartEpoch] ?: 0L
+            measuredAppSumByHour[ha.hourStartEpoch] = (cur - prevForPkg + ha.totalForegroundMs).coerceAtLeast(0L)
+        }
+        val measuredAppSpansByHour = existingCoverageByHour.mapValues { (h, cov) ->
+            TimeIntervalUtils.decodeRelativeOffsets(h, cov.measuredAppIntervalsCompact)
+        }.toMutableMap()
+        for (cov in coverageToUpsert) {
+            measuredAppSpansByHour[cov.hourStartEpoch] =
+                TimeIntervalUtils.decodeRelativeOffsets(cov.hourStartEpoch, cov.measuredAppIntervalsCompact)
+        }
+
         val recAppToInsert = mutableListOf<RecoveredHourlyAppScreenEntity>()
+        val recAppProcessedKeys = mutableSetOf<Pair<String, Long>>()
         var recAppDup = 0
-        for (ra in incoming.recoveredHourlyAppScreen) {
+        var recAppConflict = 0
+        var recAppInvalid = 0
+        for (rawRa in incoming.recoveredHourlyAppScreen) {
+            val isInvalidSysUi = com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(rawRa.packageName)
+            val hasNetBytes = rawRa.wifiRxBytes != null || rawRa.wifiTxBytes != null ||
+                rawRa.mobileRxBytes != null || rawRa.mobileTxBytes != null
+            if (isInvalidSysUi && !hasNetBytes) {
+                recAppInvalid++
+                continue
+            }
+            val ra = if (isInvalidSysUi) {
+                rawRa.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else rawRa
             val key = ra.packageName to ra.hourStartEpoch
-            if (key in existingRecAppKeys) {
+            if (!recAppProcessedKeys.add(key)) {
+                recAppDup++
+                continue
+            }
+            val ex = existingRecAppByKey[key]
+            val hLen = ScreenTimeReconciler.hourLengthMs(ra.hourStartEpoch)
+            val measuredSum = measuredAppSumByHour[ra.hourStartEpoch] ?: 0L
+            val maxRecForHour = (hLen - measuredSum).coerceAtLeast(0L)
+            if (ex == null) {
+                val clampedFg = ra.totalForegroundMs.coerceIn(0L, maxRecForHour)
+                recAppToInsert.add(ra.copy(id = 0L, totalForegroundMs = clampedFg))
+            } else if (ex.isSealed || isSealedHour(ra.hourStartEpoch)) {
                 recAppDup++
             } else {
-                existingRecAppKeys.add(key)
-                recAppToInsert.add(ra.copy(id = 0L))
+                // Scenario 1: Both existing H and restored H exist in the open 10-day window.
+                // Reconcile via true interval union minus measured spans (no double-counting).
+                val exSpans = existingRecAppCovByKey[key]?.let {
+                    TimeIntervalUtils.decodeRelativeOffsets(ra.hourStartEpoch, it.recoveredIntervalsCompact)
+                }.orEmpty()
+                val incSpans = incomingRecAppCovByKey[key]?.let {
+                    TimeIntervalUtils.decodeRelativeOffsets(ra.hourStartEpoch, it.recoveredIntervalsCompact)
+                }.orEmpty()
+                val mergedFg = if (exSpans.isNotEmpty() || incSpans.isNotEmpty()) {
+                    val union = TimeIntervalUtils.mergeSpans(exSpans + incSpans)
+                    val mSpans = measuredAppSpansByHour[ra.hourStartEpoch].orEmpty()
+                    val net = if (mSpans.isNotEmpty()) TimeIntervalUtils.subtractSpansFromList(union, mSpans) else union
+                    TimeIntervalUtils.totalDurationMs(net).coerceIn(0L, maxRecForHour)
+                } else {
+                    maxOf(ex.totalForegroundMs, ra.totalForegroundMs).coerceIn(0L, maxRecForHour)
+                }
+                val mergedSessions = maxOf(ex.sessionCount, ra.sessionCount)
+                val mergedOnBat = maxOf(ex.onBatteryForegroundMs, ra.onBatteryForegroundMs).coerceIn(0L, mergedFg)
+                val mergedChg = maxOf(ex.chargingForegroundMs, ra.chargingForegroundMs).coerceIn(0L, (mergedFg - mergedOnBat).coerceAtLeast(0L))
+                val mergedLaunch = maxOf(ex.launchCount, ra.launchCount)
+                val mergedMah = ex.attributedMah ?: ra.attributedMah
+                val mergedEnergy = ex.attributedEnergyJ ?: ra.attributedEnergyJ
+                val mergedWRx = ex.wifiRxBytes ?: ra.wifiRxBytes
+                val mergedWTx = ex.wifiTxBytes ?: ra.wifiTxBytes
+                val mergedMRx = ex.mobileRxBytes ?: ra.mobileRxBytes
+                val mergedMTx = ex.mobileTxBytes ?: ra.mobileTxBytes
+                val changed = mergedFg != ex.totalForegroundMs ||
+                    mergedSessions != ex.sessionCount ||
+                    mergedMah != ex.attributedMah ||
+                    mergedEnergy != ex.attributedEnergyJ ||
+                    mergedWRx != ex.wifiRxBytes ||
+                    mergedWTx != ex.wifiTxBytes ||
+                    mergedMRx != ex.mobileRxBytes ||
+                    mergedMTx != ex.mobileTxBytes
+                if (changed) {
+                    recAppConflict++
+                    recAppToInsert.add(
+                        ex.copy(
+                            totalForegroundMs = mergedFg,
+                            onBatteryForegroundMs = mergedOnBat,
+                            chargingForegroundMs = mergedChg,
+                            sessionCount = mergedSessions,
+                            launchCount = mergedLaunch,
+                            attributedMah = mergedMah,
+                            attributedEnergyJ = mergedEnergy,
+                            wifiRxBytes = mergedWRx,
+                            wifiTxBytes = mergedWTx,
+                            mobileRxBytes = mergedMRx,
+                            mobileTxBytes = mergedMTx,
+                            updatedAtMs = maxOf(ex.updatedAtMs, ra.updatedAtMs)
+                        )
+                    )
+                } else {
+                    recAppDup++
+                }
             }
+        }
+
+        // Scenario 2 & multi-app invariant: reconcile existing unsealed H rows whose hour gained new M
+        // even when incoming backup omits an H row for that key, then enforce strict combined per-hour cap.
+        val touchedRecAppHours = (recAppToInsert.map { it.hourStartEpoch } + hourlyAppToInsert.map { it.hourStartEpoch }).toSet()
+        val effectiveRecByKey = mutableMapOf<Pair<String, Long>, RecoveredHourlyAppScreenEntity>()
+        for (ex in existing.recoveredHourlyAppScreen) {
+            if (ex.hourStartEpoch in touchedRecAppHours) {
+                effectiveRecByKey[ex.packageName to ex.hourStartEpoch] = ex
+            }
+        }
+        val plannedRecKeys = mutableSetOf<Pair<String, Long>>()
+        for (planned in recAppToInsert) {
+            val k = planned.packageName to planned.hourStartEpoch
+            effectiveRecByKey[k] = planned
+            plannedRecKeys.add(k)
+        }
+        val recAppOverrideByKey = mutableMapOf<Pair<String, Long>, RecoveredHourlyAppScreenEntity>()
+        for (h in touchedRecAppHours) {
+            if (isSealedHour(h)) continue
+            val hLen = ScreenTimeReconciler.hourLengthMs(h)
+            val measuredSum = measuredAppSumByHour[h] ?: 0L
+            val allInHour = effectiveRecByKey.values.filter { it.hourStartEpoch == h }
+            if (allInHour.isEmpty()) continue
+            val sealedH = allInHour.filter { it.isSealed }.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+            val unsealedRows = allInHour.filter { !it.isSealed }
+            val budget = (hLen - measuredSum - sealedH).coerceAtLeast(0L)
+            val unsealedSum = unsealedRows.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+            if (unsealedSum > budget && unsealedSum > 0L) {
+                val scaled = ScreenTimeReconciler.scaleAppsDownToScreenOn(
+                    unsealedRows.associate { it.packageName to it.totalForegroundMs.coerceAtLeast(0L) },
+                    budget
+                ).appDurationsMs
+                for (row in unsealedRows) {
+                    val newFg = (scaled[row.packageName] ?: 0L).coerceIn(0L, budget)
+                    if (newFg != row.totalForegroundMs) {
+                        val ratio = if (row.totalForegroundMs > 0L) newFg.toDouble() / row.totalForegroundMs.toDouble() else 0.0
+                        val newOnBat = (row.onBatteryForegroundMs * ratio).toLong().coerceIn(0L, newFg)
+                        val newChg = (row.chargingForegroundMs * ratio).toLong().coerceIn(0L, (newFg - newOnBat).coerceAtLeast(0L))
+                        val newMah = row.attributedMah?.times(ratio)
+                        val newEnergy = row.attributedEnergyJ?.times(ratio)
+                        recAppOverrideByKey[row.packageName to row.hourStartEpoch] = row.copy(
+                            totalForegroundMs = newFg,
+                            onBatteryForegroundMs = newOnBat,
+                            chargingForegroundMs = newChg,
+                            attributedMah = newMah,
+                            attributedEnergyJ = newEnergy
+                        )
+                    }
+                }
+            }
+        }
+        if (recAppOverrideByKey.isNotEmpty()) {
+            val rebuilt = mutableListOf<RecoveredHourlyAppScreenEntity>()
+            for (planned in recAppToInsert) {
+                val k = planned.packageName to planned.hourStartEpoch
+                rebuilt.add(recAppOverrideByKey.remove(k) ?: planned)
+            }
+            for ((_, clampedExisting) in recAppOverrideByKey) {
+                rebuilt.add(clampedExisting)
+            }
+            recAppToInsert.clear()
+            recAppToInsert.addAll(rebuilt)
         }
         if (incoming.recoveredHourlyAppScreen.isNotEmpty()) {
             categories.add(
@@ -1910,21 +2123,118 @@ object IntelligentBackupMergeEngine {
                     splitSlices = 0,
                     preservedExisting = existing.recoveredHourlyAppScreen.size,
                     duplicatesSkipped = recAppDup,
-                    conflictsDetected = 0,
-                    invalidOrUnsupported = 0
+                    conflictsDetected = recAppConflict,
+                    invalidOrUnsupported = recAppInvalid
                 )
             )
         }
 
-        val existingRecDevHours = existing.recoveredHourlyDeviceScreen.mapTo(mutableSetOf()) { it.hourStartEpoch }
+        val existingRecDevByHour = existing.recoveredHourlyDeviceScreen.associateBy { it.hourStartEpoch }
+        val incomingRecDevCovByHour = incoming.recoveredCoverageHours.associateBy { it.hourStartEpoch }
         val recDevToInsert = mutableListOf<RecoveredHourlyDeviceScreenEntity>()
+        val recDevProcessedHours = mutableSetOf<Long>()
         var recDevDup = 0
+        var recDevConflict = 0
+        val effectiveMeasuredDevOnByHour = existingHourlyDevMap.mapValues { it.value.screenOnMs }.toMutableMap()
+        for (hd in hourlyDevToInsert) {
+            effectiveMeasuredDevOnByHour[hd.hourStartEpoch] = hd.screenOnMs
+        }
         for (rd in incoming.recoveredHourlyDeviceScreen) {
-            if (rd.hourStartEpoch in existingRecDevHours) {
+            if (!recDevProcessedHours.add(rd.hourStartEpoch)) {
+                recDevDup++
+                continue
+            }
+            val ex = existingRecDevByHour[rd.hourStartEpoch]
+            val hLen = ScreenTimeReconciler.hourLengthMs(rd.hourStartEpoch)
+            val measuredDevOn = effectiveMeasuredDevOnByHour[rd.hourStartEpoch] ?: 0L
+            val maxRecOn = (hLen - measuredDevOn).coerceAtLeast(0L)
+            val mCov = effectiveCoverageByHour[rd.hourStartEpoch]
+            val mSpans = mCov?.let {
+                TimeIntervalUtils.decodeRelativeOffsets(rd.hourStartEpoch, it.measuredScreenIntervalsCompact)
+            }.orEmpty()
+            val hasCompleteMeasured = ScreenTimeReconciler.hasCompleteMeasuredCoverage(
+                measuredOnMs = measuredDevOn,
+                measuredSpans = mSpans,
+                isDurationOnly = mCov?.durationOnly == true
+            )
+            if (ex == null) {
+                val safeRecOn = if (!hasCompleteMeasured && rd.osScreenOnMs > 0L) {
+                    (maxOf(measuredDevOn, rd.osScreenOnMs.coerceAtMost(hLen)) - measuredDevOn).coerceIn(0L, maxRecOn)
+                } else {
+                    rd.screenOnMs.coerceIn(0L, maxRecOn)
+                }
+                recDevToInsert.add(rd.copy(screenOnMs = safeRecOn))
+            } else if (ex.isSealed || isSealedHour(rd.hourStartEpoch)) {
                 recDevDup++
             } else {
-                existingRecDevHours.add(rd.hourStartEpoch)
-                recDevToInsert.add(rd)
+                val exOnSpans = existingRecCovByHour[rd.hourStartEpoch]?.let {
+                    TimeIntervalUtils.decodeRelativeOffsets(rd.hourStartEpoch, it.recoveredScreenIntervalsCompact)
+                }.orEmpty()
+                val incOnSpans = incomingRecDevCovByHour[rd.hourStartEpoch]?.let {
+                    TimeIntervalUtils.decodeRelativeOffsets(rd.hourStartEpoch, it.recoveredScreenIntervalsCompact)
+                }.orEmpty()
+                val mergedOsCeil = maxOf(ex.osScreenOnMs, rd.osScreenOnMs).coerceAtMost(hLen)
+                val mergedOn = if (!hasCompleteMeasured) {
+                    // Missing, duration-only, or partial measured interval coverage:
+                    // NEVER subtract empty spans from union and assume zero overlap!
+                    // Use conservative max(measured, OS) duration-only fallback.
+                    val unionDur = if (exOnSpans.isNotEmpty() || incOnSpans.isNotEmpty()) {
+                        TimeIntervalUtils.totalDurationMs(TimeIntervalUtils.mergeSpans(exOnSpans + incOnSpans))
+                    } else 0L
+                    val osFloor = if (mergedOsCeil > 0L) mergedOsCeil else unionDur.coerceAtMost(hLen)
+                    if (osFloor > 0L) {
+                        (maxOf(measuredDevOn, osFloor) - measuredDevOn).coerceIn(0L, maxRecOn)
+                    } else {
+                        maxOf(ex.screenOnMs, rd.screenOnMs).coerceIn(0L, maxRecOn)
+                    }
+                } else if (exOnSpans.isNotEmpty() || incOnSpans.isNotEmpty()) {
+                    val union = TimeIntervalUtils.mergeSpans(exOnSpans + incOnSpans)
+                    val net = if (mSpans.isNotEmpty()) TimeIntervalUtils.subtractSpansFromList(union, mSpans) else union
+                    TimeIntervalUtils.totalDurationMs(net).coerceIn(0L, maxRecOn)
+                } else {
+                    maxOf(ex.screenOnMs, rd.screenOnMs).coerceIn(0L, maxRecOn)
+                }
+                val mergedOff = maxOf(ex.screenOffMs, rd.screenOffMs).coerceIn(0L, (hLen - measuredDevOn - mergedOn).coerceAtLeast(0L))
+                val mergedWRx = ex.wifiRxBytes ?: rd.wifiRxBytes
+                val mergedWTx = ex.wifiTxBytes ?: rd.wifiTxBytes
+                val mergedMRx = ex.mobileRxBytes ?: rd.mobileRxBytes
+                val mergedMTx = ex.mobileTxBytes ?: rd.mobileTxBytes
+                val mergedWhole = ex.wholeDeviceDischargeMah ?: rd.wholeDeviceDischargeMah
+                val mergedOnMah = ex.screenOnDischargeMah ?: rd.screenOnDischargeMah
+                val mergedOffMah = ex.screenOffDischargeMah ?: rd.screenOffDischargeMah
+                val mergedTotalJ = ex.totalEnergyJ ?: rd.totalEnergyJ
+                val changed = mergedOn != ex.screenOnMs ||
+                    mergedOff != ex.screenOffMs ||
+                    mergedOsCeil != ex.osScreenOnMs ||
+                    mergedWRx != ex.wifiRxBytes ||
+                    mergedWTx != ex.wifiTxBytes ||
+                    mergedMRx != ex.mobileRxBytes ||
+                    mergedMTx != ex.mobileTxBytes ||
+                    mergedWhole != ex.wholeDeviceDischargeMah ||
+                    mergedOnMah != ex.screenOnDischargeMah ||
+                    mergedOffMah != ex.screenOffDischargeMah ||
+                    mergedTotalJ != ex.totalEnergyJ
+                if (changed) {
+                    recDevConflict++
+                    recDevToInsert.add(
+                        ex.copy(
+                            screenOnMs = mergedOn,
+                            screenOffMs = mergedOff,
+                            osScreenOnMs = mergedOsCeil,
+                            wholeDeviceDischargeMah = mergedWhole,
+                            screenOnDischargeMah = mergedOnMah,
+                            screenOffDischargeMah = mergedOffMah,
+                            totalEnergyJ = mergedTotalJ,
+                            wifiRxBytes = mergedWRx,
+                            wifiTxBytes = mergedWTx,
+                            mobileRxBytes = mergedMRx,
+                            mobileTxBytes = mergedMTx,
+                            updatedAtMs = maxOf(ex.updatedAtMs, rd.updatedAtMs)
+                        )
+                    )
+                } else {
+                    recDevDup++
+                }
             }
         }
         if (incoming.recoveredHourlyDeviceScreen.isNotEmpty()) {
@@ -1936,7 +2246,7 @@ object IntelligentBackupMergeEngine {
                     splitSlices = 0,
                     preservedExisting = existing.recoveredHourlyDeviceScreen.size,
                     duplicatesSkipped = recDevDup,
-                    conflictsDetected = 0,
+                    conflictsDetected = recDevConflict,
                     invalidOrUnsupported = 0
                 )
             )
@@ -2004,7 +2314,22 @@ object IntelligentBackupMergeEngine {
         val existingEstAppsByKey = existing.estimatedHourlyApps.associateBy { it.packageName to it.hourStartEpoch }.toMutableMap()
         val estAppToUpsert = mutableListOf<EstimatedHourlyAppEntity>()
         var estAppDup = 0
-        for (ea in incoming.estimatedHourlyApps) {
+        for (rawEa in incoming.estimatedHourlyApps) {
+            val isInvalidSysUi = com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(rawEa.packageName)
+            val hasNetBytes = rawEa.wifiRxBytes != null || rawEa.wifiTxBytes != null ||
+                rawEa.mobileRxBytes != null || rawEa.mobileTxBytes != null
+            if (isInvalidSysUi && !hasNetBytes) continue
+            val ea = if (isInvalidSysUi) {
+                rawEa.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else rawEa
             val key = ea.packageName to ea.hourStartEpoch
             val ex = existingEstAppsByKey[key]
             if (ex == null) {
@@ -2188,16 +2513,16 @@ object IntelligentBackupMergeEngine {
             monitoringSessionAppUsageToInsert = sessionAppToInsert,
             monitoringIntervalAppUsageToInsert = intervalAppToInsert,
             measuredCoverageToUpsert = coverageToUpsert,
-            recoveredCoverageToUpsert = recCovToUpsert,
-            recoveredAppCoverageToUpsert = recAppCovToUpsert,
-            recoveredHourlyAppToInsert = recAppToInsert,
-            recoveredHourlyDeviceToInsert = recDevToInsert,
-            recoveredDailyToInsert = recDailyToInsert,
-            estimatedHourlyAppToUpsert = estAppToUpsert,
-            estimatedHourlyDeviceToUpsert = estDevToUpsert,
-            estimatedDailyToUpsert = estDailyToUpsert,
-            estimatedTrueBatteryAppToUpsert = estTbAppToUpsert,
-            estimatedTrueBatteryDeviceToUpsert = estTbDevToUpsert,
+            recoveredCoverageToUpsert = if (includeUnsealedRecovered) recCovToUpsert else recCovToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            recoveredAppCoverageToUpsert = if (includeUnsealedRecovered) recAppCovToUpsert else recAppCovToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            recoveredHourlyAppToInsert = if (includeUnsealedRecovered) recAppToInsert else recAppToInsert.filter { it.isSealed || isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            recoveredHourlyDeviceToInsert = if (includeUnsealedRecovered) recDevToInsert else recDevToInsert.filter { it.isSealed || isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            recoveredDailyToInsert = if (includeUnsealedRecovered) recDailyToInsert else recDailyToInsert.filter { protectedDateBoundary != null && it.localDate < protectedDateBoundary },
+            estimatedHourlyAppToUpsert = if (includeUnsealedRecovered) estAppToUpsert else estAppToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            estimatedHourlyDeviceToUpsert = if (includeUnsealedRecovered) estDevToUpsert else estDevToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            estimatedDailyToUpsert = if (includeUnsealedRecovered) estDailyToUpsert else estDailyToUpsert.filter { protectedDateBoundary != null && it.localDate < protectedDateBoundary },
+            estimatedTrueBatteryAppToUpsert = if (includeUnsealedRecovered) estTbAppToUpsert else estTbAppToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
+            estimatedTrueBatteryDeviceToUpsert = if (includeUnsealedRecovered) estTbDevToUpsert else estTbDevToUpsert.filter { isProtectedFromUnsealedWipe(it.hourStartEpoch) },
             compactMonitoringSessionIds = compactSessionIds,
             rawScreenIdsToMarkAggregated = rawScreenIdsToMarkAggregated,
             rawForegroundIdsToMarkAggregated = rawForegroundIdsToMarkAggregated,
@@ -2298,11 +2623,11 @@ object IntelligentBackupMergeEngine {
             }
 
             for (ha in plan.hourlyAppToInsert) {
-                usageDao.upsertHourlyAppAggregate(ha)
+                usageDao.upsertMeasuredHourlyAppPreservingRecovered(ha)
             }
 
             for (hd in plan.hourlyDeviceToInsert) {
-                usageDao.upsertHourlyDeviceAggregate(hd)
+                usageDao.upsertMeasuredHourlyDevicePreservingRecovered(hd)
             }
 
             for (d in plan.dailyToInsert) {

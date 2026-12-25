@@ -237,6 +237,17 @@ class NetworkAndUsageStatsReader(private val context: Context) {
     }
 
     fun resolveAppIdentity(packageName: String, nowMs: Long = System.currentTimeMillis()): AppIdentityEntity {
+        if (packageName == InputMethodFilter.UNATTRIBUTED_SCREEN_ON_PACKAGE) {
+            labelCache.put(packageName, InputMethodFilter.UNATTRIBUTED_SCREEN_ON_LABEL)
+            return AppIdentityEntity(
+                packageName = InputMethodFilter.UNATTRIBUTED_SCREEN_ON_PACKAGE,
+                appName = InputMethodFilter.UNATTRIBUTED_SCREEN_ON_LABEL,
+                uid = 1000,
+                isSystemApp = true,
+                firstSeenAt = nowMs,
+                lastSeenAt = nowMs
+            )
+        }
         resolveVirtualPackageIdentity(packageName, nowMs)?.let { virtual ->
             labelCache.put(packageName, virtual.appName)
             return virtual

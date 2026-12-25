@@ -93,6 +93,40 @@ object UsageSummaryMerger {
             map[e.packageName to e.hourStartEpoch] = e
         }
         for (r in recovered) {
+            val isInvalidSysUi = com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(r.packageName)
+            if (isInvalidSysUi) {
+                val hasNet = r.wifiRxBytes != null || r.wifiTxBytes != null || r.mobileRxBytes != null || r.mobileTxBytes != null
+                if (!hasNet) continue
+                val key = r.packageName to r.hourStartEpoch
+                val existing = map[key]
+                if (existing == null) {
+                    map[key] = EstimatedHourlyAppEntity(
+                        id = -r.id.coerceAtLeast(1L),
+                        packageName = r.packageName,
+                        hourStartEpoch = r.hourStartEpoch,
+                        localDate = r.localDate,
+                        year = r.year,
+                        month = r.month,
+                        dayOfMonth = r.dayOfMonth,
+                        hourOfDay = r.hourOfDay,
+                        totalForegroundMs = 0L,
+                        onBatteryForegroundMs = 0L,
+                        chargingForegroundMs = 0L,
+                        sessionCount = 0,
+                        launchCount = 0,
+                        attributedMah = null,
+                        attributedEnergyJ = null,
+                        wifiRxBytes = r.wifiRxBytes,
+                        wifiTxBytes = r.wifiTxBytes,
+                        mobileRxBytes = r.mobileRxBytes,
+                        mobileTxBytes = r.mobileTxBytes,
+                        confidence = 0.0,
+                        modelVersion = 0,
+                        computedAtMs = r.updatedAtMs
+                    )
+                }
+                continue
+            }
             if (r.totalForegroundMs <= 0L && r.sessionCount <= 0) continue
             val key = r.packageName to r.hourStartEpoch
             val existing = map[key]
@@ -132,7 +166,19 @@ object UsageSummaryMerger {
                 )
             }
         }
-        return map.values.toList()
+        return map.values.map { row ->
+            if (com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(row.packageName)) {
+                row.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else row
+        }
     }
 
     /**
@@ -351,7 +397,20 @@ object UsageSummaryMerger {
         }
 
         val mMap = measured.associateBy { it.packageName }
-        val eMap = estimated.associateBy { it.packageName }
+        val eMap = estimated.mapNotNull { e ->
+            if (com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(e.packageName)) {
+                val hasNet = e.wifiRxBytes != null || e.wifiTxBytes != null || e.mobileRxBytes != null || e.mobileTxBytes != null
+                if (!hasNet) null else e.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else e
+        }.associateBy { it.packageName }
         val allPkgs = (mMap.keys + eMap.keys).distinct()
 
         return allPkgs.map { pkg ->
@@ -482,7 +541,20 @@ object UsageSummaryMerger {
     ): List<AppDailyRecordRow> {
         if (mode == ScreenTimeDisplayMode.COMPLETE || estimated.isEmpty()) return measured
         val mMap = measured.associateBy { it.packageName to it.localDate }
-        val eMap = estimated.associateBy { it.packageName to it.localDate }
+        val eMap = estimated.mapNotNull { e ->
+            if (com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(e.packageName)) {
+                val hasNet = e.wifiRxBytes != null || e.wifiTxBytes != null || e.mobileRxBytes != null || e.mobileTxBytes != null
+                if (!hasNet) null else e.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else e
+        }.associateBy { it.packageName to it.localDate }
         val keys = (mMap.keys + eMap.keys).distinct()
         return keys.map { key ->
             val m = mMap[key]
@@ -521,7 +593,22 @@ object UsageSummaryMerger {
         if (mode == ScreenTimeDisplayMode.COMPLETE || estimated.isEmpty()) return measured
         val mMap = measured.associateBy { it.packageName to it.hourStartEpoch }
         val out = measured.toMutableList()
-        for (e in estimated) {
+        for (rawE in estimated) {
+            val isInvalidSysUi = com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(rawE.packageName)
+            val hasNet = rawE.wifiRxBytes != null || rawE.wifiTxBytes != null ||
+                rawE.mobileRxBytes != null || rawE.mobileTxBytes != null
+            if (isInvalidSysUi && !hasNet) continue
+            val e = if (isInvalidSysUi) {
+                rawE.copy(
+                    totalForegroundMs = 0L,
+                    onBatteryForegroundMs = 0L,
+                    chargingForegroundMs = 0L,
+                    sessionCount = 0,
+                    launchCount = 0,
+                    attributedMah = null,
+                    attributedEnergyJ = null
+                )
+            } else rawE
             val key = e.packageName to e.hourStartEpoch
             val existing = mMap[key]
             if (existing == null) {
@@ -613,7 +700,9 @@ object UsageSummaryMerger {
                 )
             } else {
                 val hLen = ScreenTimeReconciler.hourLengthMs(e.hourStartEpoch)
-                val remainingOn = (hLen - m.screenOnMs).coerceAtLeast(0L)
+                val osCeil = m.osScreenOnMs.coerceIn(0L, hLen)
+                val effectiveCap = if (osCeil > 0L) maxOf(m.screenOnMs, osCeil) else hLen
+                val remainingOn = (effectiveCap - m.screenOnMs).coerceAtLeast(0L)
                 val addOn = e.screenOnMs.coerceAtMost(remainingOn)
                 val newOn = (m.screenOnMs + addOn).coerceAtMost(hLen)
                 val remainingOff = (hLen - newOn - m.screenOffMs).coerceAtLeast(0L)
@@ -838,18 +927,25 @@ object UsageSummaryMerger {
             val rHours = rByDate[date].orEmpty().associateBy { it.hourStartEpoch }
 
             val measuredScreenMap = mHours.mapValues { it.value.screenOnMs }
-            val recPairMap = (eHours.keys + rHours.keys).associateWith { h ->
+            val allHourKeys = (mHours.keys + eHours.keys + rHours.keys)
+            val recPairMap = allHourKeys.associateWith { h ->
                 val estOn = eHours[h]?.screenOnMs ?: 0L
                 val recRow = rHours[h]
-                val recOn = maxOf(estOn, recRow?.screenOnMs ?: 0L)
-                val osCeil = recRow?.osScreenOnMs ?: 0L
-                recOn to osCeil
+                val mRow = mHours[h]
+                val osCeil = maxOf(mRow?.osScreenOnMs ?: 0L, recRow?.osScreenOnMs ?: 0L).coerceAtLeast(0L)
+                val rawRecOn = maxOf(estOn, recRow?.screenOnMs ?: 0L)
+                val cappedRecOn = if (osCeil > 0L) {
+                    val mOn = (mRow?.screenOnMs ?: 0L).coerceAtLeast(0L)
+                    rawRecOn.coerceAtMost((osCeil - mOn).coerceAtLeast(0L))
+                } else rawRecOn
+                cappedRecOn to osCeil
             }
+            val measuredFallback = measuredDaily.firstOrNull { it.localDate == date }?.screenOnMs ?: existing.screenOnMs
             val resolvedScreen = ScreenTimeReconciler.resolveDayDisplayScreen(
                 localDate = date,
                 measuredHourlyByEpoch = measuredScreenMap,
                 recoveredHourlyByEpoch = recPairMap,
-                fallbackMeasuredDailyMs = existing.screenOnMs,
+                fallbackMeasuredDailyMs = measuredFallback,
                 tz = java.util.TimeZone.getDefault()
             )
             val dayLen = ScreenTimeReconciler.dayLengthMs(date)

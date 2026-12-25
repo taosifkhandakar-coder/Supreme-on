@@ -450,4 +450,241 @@ class EffectiveUsageRepository(
         if (mode == ScreenTimeDisplayMode.COMPLETE) emptyMap()
         else rows.mapNotNull { r -> r.attributedMah?.takeIf { it > 0.0 }?.let { r.packageName to it } }.toMap()
     }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyAppAggregates(): Flow<List<HourlyAppAggregateEntity>> {
+        val recFlow = recoveredScreenDao?.observeAllRecoveredHourlyApps() ?: flowOf(emptyList())
+        return combine(
+            usageDao.observeAllHourlyAppAggregates(),
+            estimationDao.observeAllEstimatedHourlyApps(),
+            recFlow,
+            modeFlow
+        ) { m, e, r, mode ->
+            val reconciled = if (mode == ScreenTimeDisplayMode.COMPLETE) e
+            else UsageSummaryMerger.reconcileEstimatedHourlyAppsWithRecovered(e, r)
+            UsageSummaryMerger.mergeHourlyAppEntities(m, reconciled, mode)
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }
+
+    fun observeHourlyAppAggregatesInRange(
+        startDate: String,
+        endDate: String
+    ): Flow<List<HourlyAppAggregateEntity>> {
+        val recFlow = recoveredScreenDao?.observeRecoveredHourlyAppsInRange(startDate, endDate) ?: flowOf(emptyList())
+        return combine(
+            usageDao.observeHourlyAppAggregatesInRange(startDate, endDate),
+            estimationDao.observeEstimatedHourlyAppsInRange(startDate, endDate),
+            recFlow,
+            modeFlow
+        ) { m, e, r, mode ->
+            val reconciled = if (mode == ScreenTimeDisplayMode.COMPLETE) e
+            else UsageSummaryMerger.reconcileEstimatedHourlyAppsWithRecovered(e, r)
+            UsageSummaryMerger.mergeHourlyAppEntities(m, reconciled, mode)
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }
+
+    fun observeHourlyAppTotalsForDate(
+        localDate: String
+    ): Flow<List<com.example.data.db.HourAppTotalRow>> =
+        observeHourlyAppAggregatesInRange(localDate, localDate).combine(modeFlow) { rows, _ ->
+            rows.groupBy { it.hourOfDay }
+                .entries
+                .sortedBy { it.key }
+                .map { (hour, list) ->
+                    com.example.data.db.HourAppTotalRow(
+                        hourOfDay = hour,
+                        totalForegroundMs = list.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+                    )
+                }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeHistoricalHourlyAverages(
+        excludeDate: String
+    ): Flow<List<com.example.data.db.HourAverageRow>> =
+        observeAllHourlyDeviceAggregates().combine(modeFlow) { rows, _ ->
+            rows.filter { it.localDate != excludeDate }
+                .groupBy { it.hourOfDay }
+                .entries
+                .sortedBy { it.key }
+                .map { (hour, list) ->
+                    com.example.data.db.HourAverageRow(
+                        hourOfDay = hour,
+                        avgScreenOnMs = list.map { it.screenOnMs.toDouble() }.average(),
+                        sampleDays = list.map { it.localDate }.distinct().size
+                    )
+                }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyDeviceScreenTime(): Flow<List<com.example.data.db.DateHourScreenRow>> =
+        observeAllHourlyDeviceAggregates().combine(modeFlow) { rows, _ ->
+            rows.map {
+                com.example.data.db.DateHourScreenRow(
+                    localDate = it.localDate,
+                    hourOfDay = it.hourOfDay,
+                    screenOnMs = it.screenOnMs
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyAppTotals(): Flow<List<com.example.data.db.DateHourAppTotalRow>> =
+        observeAllHourlyAppAggregates().combine(modeFlow) { rows, _ ->
+            rows.groupBy { it.localDate to it.hourOfDay }
+                .map { (key, list) ->
+                    com.example.data.db.DateHourAppTotalRow(
+                        localDate = key.first,
+                        hourOfDay = key.second,
+                        totalForegroundMs = list.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+                    )
+                }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllDailyDatesAndScreenTime(): Flow<List<com.example.data.db.DailyDateScreenRow>> =
+        observeAllDailyAggregatesFull().combine(modeFlow) { rows, _ ->
+            rows.sortedBy { it.localDate }.map {
+                com.example.data.db.DailyDateScreenRow(
+                    localDate = it.localDate,
+                    screenOnMs = it.screenOnMs
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeHourlyDeviceScreenInRange(
+        startDate: String,
+        endDate: String
+    ): Flow<List<com.example.data.db.DateHourScreenRow>> =
+        observeAllHourlyDeviceAggregates().combine(modeFlow) { rows, _ ->
+            rows.filter { it.localDate in startDate..endDate }
+                .map {
+                    com.example.data.db.DateHourScreenRow(
+                        localDate = it.localDate,
+                        hourOfDay = it.hourOfDay,
+                        screenOnMs = it.screenOnMs
+                    )
+                }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeHourlyAppsInRange(
+        startDate: String,
+        endDate: String
+    ): Flow<List<com.example.data.db.HourlyAppInRangeRow>> = combine(
+        observeHourlyAppAggregatesInRange(startDate, endDate),
+        usageDao.observeAllAppIdentities()
+    ) { rows, identities ->
+        val nameMap = identities.associate { it.packageName to it.appName }
+        rows.groupBy { it.hourOfDay to it.packageName }
+            .map { (key, list) ->
+                val (hour, pkg) = key
+                val mahList = list.mapNotNull { it.attributedMah }
+                com.example.data.db.HourlyAppInRangeRow(
+                    hourOfDay = hour,
+                    packageName = pkg,
+                    appName = nameMap[pkg],
+                    totalForegroundMs = list.sumOf { it.totalForegroundMs.coerceAtLeast(0L) },
+                    onBatteryForegroundMs = list.sumOf { it.onBatteryForegroundMs.coerceAtLeast(0L) },
+                    attributedMah = if (mahList.isNotEmpty()) mahList.sum() else null
+                )
+            }
+            .sortedWith(compareBy<com.example.data.db.HourlyAppInRangeRow> { it.hourOfDay }.thenByDescending { it.totalForegroundMs })
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeDailyDatesAndScreenInRange(
+        startDate: String,
+        endDate: String
+    ): Flow<List<com.example.data.db.DailyDateScreenRow>> =
+        observeDailyAggregatesInRange(startDate, endDate).combine(modeFlow) { rows, _ ->
+            rows.sortedBy { it.localDate }.map {
+                com.example.data.db.DailyDateScreenRow(
+                    localDate = it.localDate,
+                    screenOnMs = it.screenOnMs
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyDeviceMetrics(): Flow<List<com.example.data.db.DateHourDeviceMetricRow>> =
+        observeAllHourlyDeviceAggregates().combine(modeFlow) { rows, _ ->
+            rows.map {
+                com.example.data.db.DateHourDeviceMetricRow(
+                    localDate = it.localDate,
+                    hourOfDay = it.hourOfDay,
+                    screenOnMs = it.screenOnMs,
+                    wholeDeviceDischargeMah = it.wholeDeviceDischargeMah,
+                    appAttributedMah = it.appAttributedMah,
+                    totalEnergyJ = it.totalEnergyJ,
+                    wifiRxBytes = it.wifiRxBytes,
+                    wifiTxBytes = it.wifiTxBytes,
+                    mobileRxBytes = it.mobileRxBytes,
+                    mobileTxBytes = it.mobileTxBytes
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyAppMetrics(): Flow<List<com.example.data.db.DateHourAppMetricRow>> =
+        observeAllHourlyAppAggregates().combine(modeFlow) { rows, _ ->
+            rows.groupBy { it.localDate to it.hourOfDay }
+                .map { (key, list) ->
+                    val mah = list.mapNotNull { it.attributedMah }.takeIf { it.isNotEmpty() }?.sum()
+                    val energy = list.mapNotNull { it.attributedEnergyJ }.takeIf { it.isNotEmpty() }?.sum()
+                    val wRx = list.mapNotNull { it.wifiRxBytes }.takeIf { it.isNotEmpty() }?.sum()
+                    val wTx = list.mapNotNull { it.wifiTxBytes }.takeIf { it.isNotEmpty() }?.sum()
+                    val mRx = list.mapNotNull { it.mobileRxBytes }.takeIf { it.isNotEmpty() }?.sum()
+                    val mTx = list.mapNotNull { it.mobileTxBytes }.takeIf { it.isNotEmpty() }?.sum()
+                    com.example.data.db.DateHourAppMetricRow(
+                        localDate = key.first,
+                        hourOfDay = key.second,
+                        totalForegroundMs = list.sumOf { it.totalForegroundMs.coerceAtLeast(0L) },
+                        attributedMah = mah,
+                        attributedEnergyJ = energy,
+                        wifiRxBytes = wRx,
+                        wifiTxBytes = wTx,
+                        mobileRxBytes = mRx,
+                        mobileTxBytes = mTx
+                    )
+                }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllDailyMetricRecords(): Flow<List<com.example.data.db.DailyDateMetricRow>> =
+        observeAllDailyAggregatesFull().combine(modeFlow) { rows, _ ->
+            rows.sortedBy { it.localDate }.map {
+                com.example.data.db.DailyDateMetricRow(
+                    localDate = it.localDate,
+                    screenOnMs = it.screenOnMs,
+                    wholeDeviceDischargeMah = it.wholeDeviceDischargeMah,
+                    appAttributedMah = it.appAttributedMah,
+                    totalEnergyJ = it.totalEnergyJ,
+                    wifiRxBytes = it.wifiRxBytes,
+                    wifiTxBytes = it.wifiTxBytes,
+                    mobileRxBytes = it.mobileRxBytes,
+                    mobileTxBytes = it.mobileTxBytes
+                )
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    fun observeAllHourlyAppMetricsWithName(): Flow<List<com.example.data.db.DateHourAppMetricWithNameRow>> = combine(
+        observeAllHourlyAppAggregates(),
+        usageDao.observeAllAppIdentities()
+    ) { rows, identities ->
+        val nameMap = identities.associate { it.packageName to it.appName }
+        rows.groupBy { Triple(it.localDate, it.hourOfDay, it.packageName) }
+            .map { (key, list) ->
+                val (date, hour, pkg) = key
+                com.example.data.db.DateHourAppMetricWithNameRow(
+                    localDate = date,
+                    hourOfDay = hour,
+                    packageName = pkg,
+                    appName = nameMap[pkg],
+                    totalForegroundMs = list.sumOf { it.totalForegroundMs.coerceAtLeast(0L) },
+                    onBatteryForegroundMs = list.sumOf { it.onBatteryForegroundMs.coerceAtLeast(0L) },
+                    attributedMah = list.mapNotNull { it.attributedMah }.takeIf { it.isNotEmpty() }?.sum(),
+                    attributedEnergyJ = list.mapNotNull { it.attributedEnergyJ }.takeIf { it.isNotEmpty() }?.sum(),
+                    wifiRxBytes = list.mapNotNull { it.wifiRxBytes }.takeIf { it.isNotEmpty() }?.sum(),
+                    wifiTxBytes = list.mapNotNull { it.wifiTxBytes }.takeIf { it.isNotEmpty() }?.sum(),
+                    mobileRxBytes = list.mapNotNull { it.mobileRxBytes }.takeIf { it.isNotEmpty() }?.sum(),
+                    mobileTxBytes = list.mapNotNull { it.mobileTxBytes }.takeIf { it.isNotEmpty() }?.sum()
+                )
+            }
+            .sortedWith(
+                compareByDescending<com.example.data.db.DateHourAppMetricWithNameRow> { it.localDate }
+                    .thenBy { it.hourOfDay }
+                    .thenByDescending { it.totalForegroundMs }
+            )
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
 }

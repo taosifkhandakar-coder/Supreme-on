@@ -66,7 +66,11 @@ private data class WeeklySourceBundle(
     val recoveredDailyMap: Map<String, RecoveredDailyScreenEntity>,
     val measuredHourlyByDate: Map<String, List<HourlyDeviceAggregateEntity>>,
     val recoveredHourlyByDate: Map<String, List<RecoveredHourlyDeviceScreenEntity>>,
-    val displayMode: ScreenTimeDisplayMode
+    val displayMode: ScreenTimeDisplayMode,
+    val effectiveDailyRows: List<DailyAggregateEntity> = dailyRows,
+    val hideSystemApps: Boolean = true,
+    val hiddenSysMsByDate: Map<String, Long> = emptyMap(),
+    val visibleAppDailyRecords: List<AppDailyRecordRow> = allAppDailyRecords
 )
 
 data class IndependentDistributionUiState(
@@ -136,7 +140,8 @@ class WeeklyAnalyticsController(
     private val todayCountersFlow: StateFlow<TodayWholeDeviceCounters>,
     private val refreshTickFlow: StateFlow<Int>,
     private val recoveredDailyFlow: StateFlow<List<RecoveredDailyScreenEntity>>,
-    private val displayModeFlow: StateFlow<ScreenTimeDisplayMode>
+    private val displayModeFlow: StateFlow<ScreenTimeDisplayMode>,
+    private val effectiveUsageRepository: com.example.domain.EffectiveUsageRepository? = null
 ) {
     private val versionCounter = AtomicLong(1L)
     private val cache = SectionResultCache(maxEntries = 96)
@@ -191,7 +196,7 @@ class WeeklyAnalyticsController(
         combine(
             dbProvider().usageDao().observeAllDailyAggregatesFull(),
             dbProvider().usageDao().observeHourlyDeviceTrackedDates(),
-            dbProvider().usageDao().observeAllAppDailyRecords(),
+            effectiveUsageRepository?.observeAllAppDailyRecords() ?: dbProvider().usageDao().observeAllAppDailyRecords(),
             dbProvider().batteryDao().observeAllBatterySessionsForAnalytics(),
             recoveredDailyFlow
         ) { dailyRows, hourlyDates, appDaily, batSessions, recoveredDaily ->
@@ -199,9 +204,10 @@ class WeeklyAnalyticsController(
         },
         combine(
             dbProvider().usageDao().observeAllHourlyDeviceAggregates(),
-            dbProvider().recoveredScreenDao().observeAllRecoveredHourlyDevice()
-        ) { mHourly, rHourly ->
-            mHourly.groupBy { it.localDate } to rHourly.groupBy { it.localDate }
+            dbProvider().recoveredScreenDao().observeAllRecoveredHourlyDevice(),
+            effectiveUsageRepository?.observeAllDailyAggregatesFull() ?: dbProvider().usageDao().observeAllDailyAggregatesFull()
+        ) { mHourly, rHourly, effDaily ->
+            Triple(mHourly.groupBy { it.localDate }, rHourly.groupBy { it.localDate }, effDaily)
         },
         settingsFlow,
         todayCountersFlow,
@@ -210,7 +216,7 @@ class WeeklyAnalyticsController(
     ) { arr ->
         val raw = arr[0] as RawDbSnapshot
         @Suppress("UNCHECKED_CAST")
-        val hourlyPair = arr[1] as Pair<Map<String, List<HourlyDeviceAggregateEntity>>, Map<String, List<RecoveredHourlyDeviceScreenEntity>>>
+        val hourlyTriple = arr[1] as Triple<Map<String, List<HourlyDeviceAggregateEntity>>, Map<String, List<RecoveredHourlyDeviceScreenEntity>>, List<DailyAggregateEntity>>
         val settings = arr[2] as SupremeSettings
         val counters = arr[3] as TodayWholeDeviceCounters
         val displayMode = arr[5] as ScreenTimeDisplayMode
@@ -262,9 +268,19 @@ class WeeklyAnalyticsController(
                 liveEnergyExtraJ = liveExtraEnergyJ
             ),
             recoveredDailyMap = recoveredDailyMap,
-            measuredHourlyByDate = hourlyPair.first,
-            recoveredHourlyByDate = hourlyPair.second,
-            displayMode = displayMode
+            measuredHourlyByDate = hourlyTriple.first,
+            recoveredHourlyByDate = hourlyTriple.second,
+            displayMode = displayMode,
+            effectiveDailyRows = hourlyTriple.third,
+            hideSystemApps = settings.hideSystemAppsScreenTime,
+            hiddenSysMsByDate = com.example.domain.SystemAppScreenTimeFilter.hiddenSystemMsByDate(
+                raw.appDaily,
+                settings.hideSystemAppsScreenTime
+            ),
+            visibleAppDailyRecords = com.example.domain.SystemAppScreenTimeFilter.filterAppDailyRecords(
+                raw.appDaily,
+                settings.hideSystemAppsScreenTime
+            )
         )
     }
         .flowOn(Dispatchers.Default)
@@ -273,7 +289,7 @@ class WeeklyAnalyticsController(
     // Historical Sat–Fri weeks available for the Week Picker modal
     val historicalWeeks: StateFlow<List<WeekWindowSummary>> = sourceBundleFlow
         .map { b ->
-            if (b == null) emptyList() else cache.getOrPut("hist_weeks:${b.displayMode.key}:${b.dataVersion}") {
+            if (b == null) emptyList() else cache.getOrPut("hist_weeks:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
                 val recDates = if (b.displayMode == ScreenTimeDisplayMode.FULL) (b.recoveredDailyMap.keys + b.recoveredHourlyByDate.keys) else emptySet()
                 WeeklyAnalyticsEngine.listHistoricalWeekStartsDesc(
                     dailyRows = b.dailyRows,
@@ -290,7 +306,8 @@ class WeeklyAnalyticsController(
                         recoveredDailyMap = b.recoveredDailyMap,
                         displayMode = b.displayMode,
                         measuredHourlyByDate = b.measuredHourlyByDate,
-                        recoveredHourlyByDate = b.recoveredHourlyByDate
+                        recoveredHourlyByDate = b.recoveredHourlyByDate,
+                        hiddenSystemMsByDate = b.hiddenSysMsByDate
                     )
                 }
             }
@@ -301,7 +318,7 @@ class WeeklyAnalyticsController(
     // Section 5 — Day-Based Average (Saturday..Friday across all eligible historical records)
     val dayBasedAverageState: StateFlow<DayBasedAverageSnapshot?> = sourceBundleFlow
         .map { b ->
-            if (b == null) null else cache.getOrPut("day_avg:${b.displayMode.key}:${b.dataVersion}") {
+            if (b == null) null else cache.getOrPut("day_avg:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
                 val allEligible = WeeklyAnalyticsEngine.buildAllEligibleHistoricalDays(
                     dailyRows = b.dailyRows,
                     trackingEvidenceDates = b.trackingEvidenceDates,
@@ -310,7 +327,8 @@ class WeeklyAnalyticsController(
                     recoveredDailyMap = b.recoveredDailyMap,
                     displayMode = b.displayMode,
                     measuredHourlyByDate = b.measuredHourlyByDate,
-                    recoveredHourlyByDate = b.recoveredHourlyByDate
+                    recoveredHourlyByDate = b.recoveredHourlyByDate,
+                    hiddenSystemMsByDate = b.hiddenSysMsByDate
                 )
                 WeeklyAnalyticsEngine.buildDayBasedAverages(allEligible)
             }
@@ -325,7 +343,7 @@ class WeeklyAnalyticsController(
         dayBasedAverageState
     ) { b, weekStart, dayAvg ->
         if (b == null || dayAvg == null) return@combine null
-        cache.getOrPut("overview:$weekStart:${b.displayMode.key}:${b.dataVersion}") {
+        cache.getOrPut("overview:$weekStart:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
             WeeklyAnalyticsEngine.buildWeeklyOverview(
                 selectedWeekStart = weekStart,
                 todayDate = b.todayDate,
@@ -333,12 +351,13 @@ class WeeklyAnalyticsController(
                 trackingEvidenceDates = b.trackingEvidenceDates,
                 liveToday = b.liveToday,
                 installEpochMs = b.installEpochMs,
-                allAppDailyRecords = b.allAppDailyRecords,
+                allAppDailyRecords = b.visibleAppDailyRecords,
                 dayBasedAvg = dayAvg,
                 recoveredDailyMap = b.recoveredDailyMap,
                 displayMode = b.displayMode,
                 measuredHourlyByDate = b.measuredHourlyByDate,
-                recoveredHourlyByDate = b.recoveredHourlyByDate
+                recoveredHourlyByDate = b.recoveredHourlyByDate,
+                hiddenSystemMsByDate = b.hiddenSysMsByDate
             )
         }
     }
@@ -351,7 +370,7 @@ class WeeklyAnalyticsController(
         _distributionCustomStart,
         _distributionCustomEnd
     ) { b, filter, cStart, cEnd ->
-        if (b == null) emptyList() else cache.getOrPut("dist_apps:${filter.name}:$cStart:$cEnd:${b.dataVersion}") {
+        if (b == null) emptyList() else cache.getOrPut("dist_apps:${filter.name}:$cStart:$cEnd:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
             val (s, e, _) = WeeklyAnalyticsEngine.buildIndependentDurationDistribution(
                 filter = filter,
                 customStart = cStart,
@@ -361,9 +380,12 @@ class WeeklyAnalyticsController(
                 todayDate = b.todayDate,
                 liveToday = b.liveToday,
                 recoveredDailyMap = b.recoveredDailyMap,
-                displayMode = b.displayMode
+                displayMode = b.displayMode,
+                measuredHourlyByDate = b.measuredHourlyByDate,
+                recoveredHourlyByDate = b.recoveredHourlyByDate,
+                hiddenSystemMsByDate = b.hiddenSysMsByDate
             )
-            b.allAppDailyRecords.groupBy { it.packageName }
+            b.visibleAppDailyRecords.groupBy { it.packageName }
                 .map { (pkg, rows) ->
                     val name = rows.firstNotNullOfOrNull { it.appName?.takeIf(String::isNotBlank) } ?: pkg
                     val isSys = rows.any { it.isSystemApp == true }
@@ -406,7 +428,7 @@ class WeeklyAnalyticsController(
         _distributionSelectedAppPkg
     ) { b, filter, cStart, cEnd, selPkg ->
         if (b == null) return@combine IndependentDistributionUiState(filter = filter, selectedAppPkg = selPkg)
-        cache.getOrPut("sec54:${filter.name}:$cStart:$cEnd:${selPkg ?: "ALL"}:${b.displayMode.key}:${b.dataVersion}") {
+        cache.getOrPut("sec54:${filter.name}:$cStart:$cEnd:${selPkg ?: "ALL"}:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
             val (s, e, dist) = WeeklyAnalyticsEngine.buildIndependentDurationDistribution(
                 filter = filter,
                 customStart = cStart,
@@ -418,7 +440,8 @@ class WeeklyAnalyticsController(
                 recoveredDailyMap = b.recoveredDailyMap,
                 displayMode = b.displayMode,
                 measuredHourlyByDate = b.measuredHourlyByDate,
-                recoveredHourlyByDate = b.recoveredHourlyByDate
+                recoveredHourlyByDate = b.recoveredHourlyByDate,
+                hiddenSystemMsByDate = b.hiddenSysMsByDate
             )
             val allEligible = WeeklyAnalyticsEngine.buildAllEligibleHistoricalDays(
                 dailyRows = b.dailyRows,
@@ -428,15 +451,17 @@ class WeeklyAnalyticsController(
                 recoveredDailyMap = b.recoveredDailyMap,
                 displayMode = b.displayMode,
                 measuredHourlyByDate = b.measuredHourlyByDate,
-                recoveredHourlyByDate = b.recoveredHourlyByDate
+                recoveredHourlyByDate = b.recoveredHourlyByDate,
+                hiddenSystemMsByDate = b.hiddenSysMsByDate
             )
             val deviceSotByDate = allEligible.mapNotNull { d -> d.screenOnMs?.let { d.localDate to it } }.toMap()
-            val deviceMahByDate = b.dailyRows.associate { d ->
+            val resourceRows = if (b.displayMode == ScreenTimeDisplayMode.FULL) b.effectiveDailyRows else b.dailyRows
+            val deviceMahByDate = resourceRows.associate { d ->
                 val liveExtra = if (d.localDate == b.todayDate) (b.liveToday.liveWholeDeviceExtraMah) else 0.0
                 val mah = d.wholeDeviceDischargeMah?.let { it + liveExtra }
                 d.localDate to mah
             }
-            val deviceNetByDate = b.dailyRows.associate { d ->
+            val deviceNetByDate = resourceRows.associate { d ->
                 val hasNet = d.wifiRxBytes != null || d.wifiTxBytes != null || d.mobileRxBytes != null || d.mobileTxBytes != null
                 val net = if (!hasNet) null else (d.wifiRxBytes ?: 0L) + (d.wifiTxBytes ?: 0L) + (d.mobileRxBytes ?: 0L) + (d.mobileTxBytes ?: 0L)
                 d.localDate to net
@@ -488,7 +513,9 @@ class WeeklyAnalyticsController(
                 dbProvider().recoveredScreenDao().observeRecoveredHourlyAppsForPackage(pkg),
                 dbProvider().estimationDao().observeAppLifetimeHourlyHistory(pkg)
             ) { measured, recovered, estimated ->
-                Triple(measured, recovered, estimated)
+                val cleanRec = recovered.filter { !com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(it.packageName) }
+                val cleanEst = estimated.filter { !com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(it.packageName) }
+                Triple(measured, cleanRec, cleanEst)
             }
         }
     }
@@ -617,7 +644,7 @@ class WeeklyAnalyticsController(
         val cStart = arr[4] as String
         val cEnd = arr[5] as String
 
-        cache.getOrPut("cmp:$targetSat:${baseSat ?: "prev"}:${span.name}:$cStart:$cEnd:${b.displayMode.key}:${b.dataVersion}") {
+        cache.getOrPut("cmp:$targetSat:${baseSat ?: "prev"}:${span.name}:$cStart:$cEnd:${b.displayMode.key}:${b.hideSystemApps}:${b.dataVersion}") {
             WeeklyAnalyticsEngine.buildWeeklyComparison(
                 targetWeekStart = targetSat,
                 baselineWeekStart = baseSat,
@@ -631,7 +658,8 @@ class WeeklyAnalyticsController(
                 recoveredDailyMap = b.recoveredDailyMap,
                 displayMode = b.displayMode,
                 measuredHourlyByDate = b.measuredHourlyByDate,
-                recoveredHourlyByDate = b.recoveredHourlyByDate
+                recoveredHourlyByDate = b.recoveredHourlyByDate,
+                hiddenSystemMsByDate = b.hiddenSysMsByDate
             )
         }
     }

@@ -109,6 +109,7 @@ fun AppDetailScreen(
 
     val tc = LocalTelemetryColors.current
     val history by viewModel.observeAppHourlyHistory(packageName).collectAsStateWithLifecycle(emptyList())
+    val measuredHistory by viewModel.observeAppMeasuredHourlyHistory(packageName).collectAsStateWithLifecycle(emptyList())
     val rangeApps by viewModel.rangeAppUsage.collectAsStateWithLifecycle()
     val allDailyScreenOnByDate by viewModel.allDailyScreenOnByDate.collectAsStateWithLifecycle()
     val todayScreenOnLiveMs by viewModel.todayScreenOnLiveMs.collectAsStateWithLifecycle()
@@ -121,13 +122,21 @@ fun AppDetailScreen(
     val recoveredHourlyApps by viewModel.recoveredAllHourlyApps.collectAsStateWithLifecycle()
 
     val appRecoveredHourly = remember(recoveredHourlyApps, packageName) {
-        recoveredHourlyApps.filter { it.packageName == packageName }
+        recoveredHourlyApps.filter {
+            it.packageName == packageName &&
+                !com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(it.packageName)
+        }
     }
     val appRecoveredMs = remember(appRecoveredHourly) {
         appRecoveredHourly.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
     }
-    val appMeasuredMs = remember(history) {
-        history.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+    val appMeasuredMs = remember(measuredHistory) {
+        measuredHistory.sumOf { it.totalForegroundMs.coerceAtLeast(0L) }
+    }
+    val appEstimatedMah = remember(history, measuredHistory) {
+        val effMah = history.mapNotNull { it.attributedMah }.takeIf { it.isNotEmpty() }?.sum() ?: 0.0
+        val measMah = measuredHistory.mapNotNull { it.attributedMah }.takeIf { it.isNotEmpty() }?.sum() ?: 0.0
+        (effMah - measMah).coerceAtLeast(0.0)
     }
     val todayStr = TimeAndFormatUtils.todayLocalDate()
     val earliestAppDate = remember(history, appRecoveredHourly, todayStr) {
@@ -266,7 +275,7 @@ fun AppDetailScreen(
             liveActiveMah = liveForeground.activeSessionMah,
             liveActiveEnergyJ = liveForeground.activeSessionEnergyJ,
             todayLiveScreenOnMs = todayScreenOnLiveMs,
-            recoveredHourly = appRecoveredHourly,
+            recoveredHourly = emptyList(),
             displayMode = screenTimeMode
         )
     }
@@ -292,7 +301,7 @@ fun AppDetailScreen(
             packageName = packageName,
             window = cumulativeWindow,
             measuredHourly = history,
-            recoveredHourly = appRecoveredHourly,
+            recoveredHourly = emptyList(),
             metric = selectedCumulativeMetric,
             dataSubMetric = selectedCumulativeDataSub,
             transport = selectedCumulativeTransport,
@@ -569,7 +578,14 @@ fun AppDetailScreen(
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                text = "Measured ${TimeAndFormatUtils.formatDurationSeconds(appMeasuredMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(appRecoveredMs)} = Full ${TimeAndFormatUtils.formatDurationSeconds(appMeasuredMs + appRecoveredMs)}. Energy, mAh, and drain rates stay measured-only.",
+                                text = buildString {
+                                    append("Measured ${TimeAndFormatUtils.formatDurationSeconds(appMeasuredMs)} + Recovered ${TimeAndFormatUtils.formatDurationSeconds(appRecoveredMs)} = Full ${TimeAndFormatUtils.formatDurationSeconds(appMeasuredMs + appRecoveredMs)}.")
+                                    if (appEstimatedMah > 0.0) {
+                                        append(" Includes estimated recovered battery drain (~${String.format(java.util.Locale.US, "%.1f", appEstimatedMah)} mAh) based on measured baselines.")
+                                    } else {
+                                        append(" Recovered battery and energy estimates appear when sufficient measured baselines exist.")
+                                    }
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = tc.textMuted
                             )

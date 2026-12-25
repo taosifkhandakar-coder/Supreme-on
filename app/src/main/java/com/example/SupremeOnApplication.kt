@@ -112,6 +112,17 @@ class AppContainer(private val appContext: Context) {
             advancedNetworkMonitor = advancedNetworkMonitor,
             onRestoreCompleted = { reason ->
                 estimationCoordinator.requestRecalculation(reason = reason, forceFull = true)
+            },
+            onReconstructRecoveredAfterRestore = { reason, windowStartOverrideMs ->
+                if (com.example.monitoring.PermissionChecker.hasUsageAccess(appContext)) {
+                    screenTimeRecoveryEngine.runRecovery(
+                        reason = reason,
+                        windowStartOverrideMs = windowStartOverrideMs
+                    )
+                    true
+                } else {
+                    false
+                }
             }
         )
 }

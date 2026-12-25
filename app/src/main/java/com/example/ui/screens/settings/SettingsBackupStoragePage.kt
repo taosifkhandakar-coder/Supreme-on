@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
@@ -19,15 +20,19 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,7 +59,10 @@ fun BackupStorageCategoryPage(
     onExportUsbCsv: () -> Unit,
     onCreateZipBackup: () -> Unit,
     onRestoreZip: () -> Unit,
-    onOpenReport: (OperationReportEntity) -> Unit
+    onOpenReport: (OperationReportEntity) -> Unit,
+    repairRunning: Boolean = false,
+    lastRepairSummary: String? = null,
+    onRepairHistoricalData: () -> Unit = {}
 ) {
     val tc = LocalTelemetryColors.current
     val effectiveLastBackupMs = listOfNotNull(
@@ -76,14 +84,14 @@ fun BackupStorageCategoryPage(
         Spacer(Modifier.height(10.dp))
         storage?.let { st ->
             GuruKvRow("SQLite Database Size", TimeAndFormatUtils.formatBytes(st.dbSizeBytes))
-            GuruKvRow("Temporary Raw Rows (>24h)", "${st.rawForegroundCount + st.rawScreenCount} sess • ${st.rawBatterySampleCount} samples")
+            GuruKvRow("Temporary Raw Rows (>10d)", "${st.rawForegroundCount + st.rawScreenCount} sess • ${st.rawBatterySampleCount} samples")
             GuruKvRow("Permanent Aggregates", "${st.hourlyAppAggregateCount} hr-app • ${st.hourlyDeviceAggregateCount} hr-dev • ${st.dailyAggregateCount} days")
             GuruKvRow("Derived Estimates (rebuildable)", "${st.estimatedHourlyAppCount} app • ${st.estimatedHourlyDeviceCount} dev • ${st.estimatedDailyCount} days")
             GuruKvRow("True Battery Rows", "${st.trueBatteryHourlyCount} measured • ${st.estimatedTrueBatteryCount} est.")
             GuruKvRow("App Profiles & Reports", "${st.appProfileCount} profiles • ${st.operationReportCount} reports")
             GuruKvRow("Permanent Battery Sessions", "${st.batterySessionCount} sessions")
             GuruKvRow("Last Aggregation", if (st.lastAggregationEpochMs > 0) TimeAndFormatUtils.formatDateTime(st.lastAggregationEpochMs) else "Pending")
-            GuruKvRow("Last 24h Cleanup", if (st.lastCleanupEpochMs > 0) "${TimeAndFormatUtils.formatDateTime(st.lastCleanupEpochMs)} (${st.lastCleanupDeletedRows})" else "Never")
+            GuruKvRow("Last 10d Cleanup", if (st.lastCleanupEpochMs > 0) "${TimeAndFormatUtils.formatDateTime(st.lastCleanupEpochMs)} (${st.lastCleanupDeletedRows})" else "Never")
         }
         GuruKvRow(
             "Last ZIP Backup",
@@ -98,7 +106,7 @@ fun BackupStorageCategoryPage(
         ) {
             Icon(Icons.Filled.CleaningServices, contentDescription = null)
             Spacer(Modifier.width(6.dp))
-            Text("Run Hourly/Daily Aggregation & 24h Cleanup")
+            Text("Run Hourly/Daily Aggregation & 10d Cleanup")
         }
 
         Spacer(Modifier.height(8.dp))
@@ -147,10 +155,63 @@ fun BackupStorageCategoryPage(
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Daily CSV exports measured, recovered, estimated, and full columns separately. ZIP backups preserve measured & recovered tables; estimates are rebuilt automatically after restore.",
+            text = "Daily CSV exports measured, recovered, estimated, and full columns separately. ZIP backups preserve unified measured + recovered hourly records, coverage ledger, and 10-day raw data; estimates are rebuilt automatically after restore.",
             style = MaterialTheme.typography.bodySmall,
             color = tc.textMuted
         )
+    }
+
+    TelemetryCard(borderColor = tc.cyan.copy(alpha = 0.35f)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            GuruIconCircle(Icons.Filled.Build, tc.cyan, size = 32.dp, iconSize = 17.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Repair Historical Data", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "Rebuilds measured + recovered hourly aggregates, reconciles overlaps, re-runs recovery, and refreshes estimates for today through 7 days back. Sealed hours older than 10 days are never altered.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tc.textMuted
+                )
+            }
+        }
+        if (!lastRepairSummary.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = lastRepairSummary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = onRepairHistoricalData,
+            enabled = !repairRunning,
+            colors = ButtonDefaults.buttonColors(containerColor = tc.cyan),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .semantics {
+                    contentDescription = "Repair historical data from today through the last 7 days"
+                }
+                .testTag("data_management_repair_7d_button")
+        ) {
+            if (repairRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Repairing 7 days…", color = MaterialTheme.colorScheme.onPrimary)
+            } else {
+                Icon(Icons.Filled.Build, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
+                Spacer(Modifier.width(6.dp))
+                Text("Repair Historical Data (Last 7 Days)", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
     }
 
     // Backup history list (newest first) from operation_reports

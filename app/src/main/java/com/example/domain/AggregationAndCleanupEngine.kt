@@ -40,6 +40,30 @@ data class StorageStatsSnapshot(
     val operationReportCount: Int = 0
 )
 
+data class SealResult(
+    val cutoffMs: Long,
+    val cutoffDate: String,
+    val newlySealedAppRows: Int,
+    val newlySealedDeviceRows: Int,
+    val watermarkAdvanced: Boolean
+) {
+    val totalNewlySealed: Int get() = newlySealedAppRows + newlySealedDeviceRows
+}
+
+data class SealStatusSnapshot(
+    val sealedUntilEpochMs: Long,
+    val sealedCutoffDate: String?,
+    val sealedAppRows: Int,
+    val sealedDeviceRows: Int,
+    val unsealedOverTenDaysAppRows: Int,
+    val unsealedOverTenDaysDeviceRows: Int,
+    val earliestSealedDate: String?,
+    val latestSealedDate: String?
+) {
+    val totalSealedRows: Int get() = sealedAppRows + sealedDeviceRows
+    val totalUnsealedOverTenDaysRows: Int get() = unsealedOverTenDaysAppRows + unsealedOverTenDaysDeviceRows
+}
+
 class AggregationAndCleanupEngine(
     private val db: SupremeOnDatabase,
     private val settingsStore: SettingsStore
@@ -50,7 +74,7 @@ class AggregationAndCleanupEngine(
 
     companion object {
         const val RAW_SESSION_RETENTION_MS = 10L * 24L * 60L * 60L * 1000L // 10 days for raw foreground & screen sessions
-        const val RAW_BATTERY_SAMPLE_RETENTION_MS = 24L * 60L * 60L * 1000L // 24 hours for raw battery samples
+        const val RAW_BATTERY_SAMPLE_RETENTION_MS = 10L * 24L * 60L * 60L * 1000L // 10 days for raw battery samples
         const val ONE_HOUR_MS = 3_600_000L
         // Minimum physically plausible Li-ion cell voltage (V) for verifying mAh vs measured Joules.
         // A 2x mAh double-counting bug produces implied voltage ~1.9V (< 2.8V).
@@ -168,11 +192,12 @@ class AggregationAndCleanupEngine(
             MeasurementQuality.ESTIMATED -> 2
             MeasurementQuality.RECOVERED -> 1
             MeasurementQuality.RECOVERY_ESTIMATED -> 0
+            MeasurementQuality.RECOVERY_ONLY -> -1
             else -> -1
         }
 
         fun preferQuality(existing: String, incoming: String): String =
-            if (qualityRank(incoming) >= qualityRank(existing)) incoming else existing
+            if (existing == MeasurementQuality.RECOVERY_ONLY || qualityRank(incoming) >= qualityRank(existing)) incoming else existing
 
         /**
          * Per-hour network rollup for daily aggregates: for each hour present in either
@@ -346,10 +371,12 @@ class AggregationAndCleanupEngine(
                                 launchCount = existing.launchCount + addSessionCount,
                                 attributedMah = addNullableDouble(existing.attributedMah, mahSlice),
                                 attributedEnergyJ = addNullableDouble(existing.attributedEnergyJ, energySlice),
-                                measurementQuality = preferQuality(existing.measurementQuality, session.measurementQuality)
+                                measurementQuality = preferQuality(existing.measurementQuality, session.measurementQuality),
+                                sourceTier = if (existing.hasMeasuredData) existing.sourceTier else MeasurementQuality.MEASURED,
+                                confidence = if (existing.hasMeasuredData) existing.confidence else 1.0
                             )
                         }
-                        usageDao.upsertHourlyAppAggregate(updated)
+                        usageDao.upsertMeasuredHourlyAppPreservingRecovered(updated)
 
                         // Reconcile app-attributed discharge into hourly device aggregate
                         val existingDev = usageDao.getHourlyDeviceAggregate(slice.hourStartEpoch)
@@ -396,10 +423,11 @@ class AggregationAndCleanupEngine(
                                 wholeDeviceDischargeMah = newWholeMah,
                                 unallocatedMah = newUnallocated,
                                 totalEnergyJ = addNullableDouble(existingDev.totalEnergyJ, energySlice),
-                                quality = preferQuality(existingDev.quality, session.measurementQuality)
+                                quality = preferQuality(existingDev.quality, session.measurementQuality),
+                                confidence = if (existingDev.hasMeasuredData) existingDev.confidence else 1.0
                             )
                         }
-                        usageDao.upsertHourlyDeviceAggregate(updatedDev)
+                        usageDao.upsertMeasuredHourlyDevicePreservingRecovered(updatedDev)
                     }
                 }
                 if (fgIds.isNotEmpty()) {
@@ -480,10 +508,11 @@ class AggregationAndCleanupEngine(
                                 unallocatedMah = newUnallocated,
                                 screenOffEnergyJ = addNullableDouble(existingDev.screenOffEnergyJ, offEnergySlice),
                                 totalEnergyJ = addNullableDouble(existingDev.totalEnergyJ, offEnergySlice),
-                                quality = preferQuality(existingDev.quality, scr.quality)
+                                quality = preferQuality(existingDev.quality, scr.quality),
+                                confidence = if (existingDev.hasMeasuredData) existingDev.confidence else 1.0
                             )
                         }
-                        usageDao.upsertHourlyDeviceAggregate(updatedDev)
+                        usageDao.upsertMeasuredHourlyDevicePreservingRecovered(updatedDev)
                     }
                 }
                 if (screenIds.isNotEmpty()) {
@@ -578,7 +607,8 @@ class AggregationAndCleanupEngine(
             db.withTransaction {
                 val allHourlyApps = usageDao.getAllHourlyAppAggregatesSync()
                 val allHourlyDevs = usageDao.getAllHourlyDeviceAggregatesSync()
-                if (allHourlyApps.isEmpty() && allHourlyDevs.isEmpty()) return@withTransaction
+                val allRecAppsCheck = db.recoveredScreenDao().getAllRecoveredHourlyAppsSync()
+                if (allHourlyApps.isEmpty() && allHourlyDevs.isEmpty() && allRecAppsCheck.isEmpty()) return@withTransaction
 
                 val allRawFg = if (allHourlyApps.isNotEmpty()) {
                     deduplicateForegroundSessions(
@@ -688,7 +718,7 @@ class AggregationAndCleanupEngine(
                     }
 
                     for (r in repairedRows) {
-                        usageDao.upsertHourlyAppAggregate(r)
+                        usageDao.upsertMeasuredHourlyAppPreservingRecovered(r)
                     }
 
                     // Reconcile HourlyDeviceAggregateEntity without clipping valid measured app time down
@@ -723,7 +753,7 @@ class AggregationAndCleanupEngine(
                             else -> max(repairedSumEnergy, existingEnergy)
                         }
                         val newScreenOnMs = existingDev.screenOnMs.coerceIn(0L, hLen)
-                        usageDao.upsertHourlyDeviceAggregate(
+                        usageDao.upsertMeasuredHourlyDevicePreservingRecovered(
                             existingDev.copy(
                                 screenOnMs = newScreenOnMs,
                                 appAttributedMah = repairedAppMah,
@@ -770,12 +800,66 @@ class AggregationAndCleanupEngine(
                         val fixedOn = (rawScreenOnByHour[dev.hourStartEpoch] ?: dev.screenOnMs).coerceIn(0L, hLen)
                         val fixedOff = (rawScreenOffByHour[dev.hourStartEpoch] ?: dev.screenOffMs)
                             .coerceIn(0L, (hLen - fixedOn).coerceAtLeast(0L))
-                        usageDao.upsertHourlyDeviceAggregate(
+                        usageDao.upsertMeasuredHourlyDevicePreservingRecovered(
                             dev.copy(screenOnMs = fixedOn, screenOffMs = fixedOff)
                         )
                         repairedHours++
                         affectedDates.add(dev.localDate)
                     }
+                }
+
+                // Scrub legacy System UI recovered foreground/session rows on unsealed hours while keeping OS network bytes.
+                val recDao = db.recoveredScreenDao()
+                val scrubbedRecDates = mutableSetOf<String>()
+                val allRecApps = recDao.getAllRecoveredHourlyAppsSync()
+                val invalidIdsToDelete = mutableListOf<Long>()
+                val invalidRowsToZero = mutableListOf<com.example.data.db.RecoveredHourlyAppScreenEntity>()
+                for (rec in allRecApps) {
+                    if (rec.isSealed || (sealedUntilMs > 0L && rec.hourStartEpoch < sealedUntilMs)) continue
+                    if (!com.example.monitoring.InputMethodFilter.isInvalidRecoveredForegroundPackage(rec.packageName)) continue
+                    val hasNet = rec.wifiRxBytes != null || rec.wifiTxBytes != null ||
+                        rec.mobileRxBytes != null || rec.mobileTxBytes != null
+                    if (hasNet) {
+                        if (rec.totalForegroundMs > 0L || rec.sessionCount > 0 || rec.attributedMah != null || rec.attributedEnergyJ != null) {
+                            invalidRowsToZero.add(
+                                rec.copy(
+                                    totalForegroundMs = 0L,
+                                    onBatteryForegroundMs = 0L,
+                                    chargingForegroundMs = 0L,
+                                    sessionCount = 0,
+                                    launchCount = 0,
+                                    attributedMah = null,
+                                    attributedEnergyJ = null,
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                            )
+                            scrubbedRecDates.add(rec.localDate)
+                            affectedDates.add(rec.localDate)
+                            repairedHours++
+                        }
+                    } else if (rec.id != 0L) {
+                        invalidIdsToDelete.add(rec.id)
+                        scrubbedRecDates.add(rec.localDate)
+                        affectedDates.add(rec.localDate)
+                        repairedHours++
+                    }
+                }
+                if (invalidIdsToDelete.isNotEmpty()) {
+                    invalidIdsToDelete.chunked(500).forEach { chunk ->
+                        recDao.deleteRecoveredHourlyAppsByIds(chunk)
+                    }
+                }
+                if (invalidRowsToZero.isNotEmpty()) {
+                    recDao.upsertRecoveredHourlyApps(invalidRowsToZero)
+                }
+                for (date in scrubbedRecDates) {
+                    ScreenTimeRecoveryEngine.rebuildRecoveredDailyForDate(
+                        date = date,
+                        recDao = recDao,
+                        usageDao = usageDao,
+                        sawDeviceScreenEvents = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P,
+                        nowMs = System.currentTimeMillis()
+                    )
                 }
 
                 for (date in affectedDates) {
@@ -848,6 +932,16 @@ class AggregationAndCleanupEngine(
                         usageDao = usageDao,
                         sealedUntilMs = sealedUntilMs
                     )
+                    val estDao = db.estimationDao()
+                    val unsealedDateRows = targetDates.filter { sealedDateBoundary == null || it > sealedDateBoundary }
+                    if (unsealedDateRows.isNotEmpty()) {
+                        estDao.deleteEstimatedHourlyAppsInRange(unsealedDateRows.first(), unsealedDateRows.last())
+                        estDao.deleteEstimatedHourlyDevicesInRange(unsealedDateRows.first(), unsealedDateRows.last())
+                        estDao.deleteEstimatedDailyInRange(unsealedDateRows.first(), unsealedDateRows.last())
+                    }
+                    if (sealedDateBoundary != null && sealedDateBoundary in targetDates) {
+                        estDao.deleteUnsealedEstimatedData(sealedUntilMs, sealedDateBoundary)
+                    }
                 }
             }
             touchedCount
@@ -915,6 +1009,21 @@ class AggregationAndCleanupEngine(
             totalRecoveredAppMs = 0L,
             totalRecoveredDeviceScreenOnMs = 0L
         )
+        val durationOnlyMeasuredHours = buildSet {
+            for (h in (measuredDevOn.keys + measuredCovMap.keys)) {
+                val mOn = measuredDevOn[h] ?: 0L
+                val cov = measuredCovMap[h]
+                val mSpans = measuredScreenOnSpansByHour[h].orEmpty()
+                if (mOn > 0L && !ScreenTimeReconciler.hasCompleteMeasuredCoverage(
+                        measuredOnMs = mOn,
+                        measuredSpans = mSpans,
+                        isDurationOnly = cov?.durationOnly == true
+                    )
+                ) {
+                    add(h)
+                }
+            }
+        }
         val reconciled = ScreenTimeRecoveryCalculator.mergeWithExistingRecovered(
             fresh = emptyFresh,
             existingApps = existingRecApps,
@@ -928,7 +1037,8 @@ class AggregationAndCleanupEngine(
             existingScreenOnSpans = existingScreenOnSpans,
             existingScreenOffSpans = existingScreenOffSpans,
             measuredAppSpansByHour = measuredAppSpansByHour,
-            measuredScreenOnSpansByHour = measuredScreenOnSpansByHour
+            measuredScreenOnSpansByHour = measuredScreenOnSpansByHour,
+            durationOnlyMeasuredHours = durationOnlyMeasuredHours
         )
 
         val sealedAppIds = existingRecApps
@@ -1039,8 +1149,21 @@ class AggregationAndCleanupEngine(
         val month = parts[1].toIntOrNull() ?: return
         val day = parts[2].toIntOrNull() ?: return
 
+        val sealedUntilMs = settingsStore.getCurrent().sealedUntilEpochMs
+        val sealedDateBoundary = if (sealedUntilMs > 0L) TimeAndFormatUtils.formatLocalDate(sealedUntilMs) else null
+        if (sealedDateBoundary != null && localDate < sealedDateBoundary) {
+            return
+        }
+
         val appRows = usageDao.getHourlyAppAggregatesForDate(localDate)
         val devRows = usageDao.getHourlyDeviceAggregatesForDateSync(localDate)
+
+        // Never overwrite or delete a date whose existing hourly rows are completely sealed.
+        val hasAnySealed = appRows.any { it.isSealed } || devRows.any { it.isSealed }
+        val hasAnyUnsealed = appRows.any { !it.isSealed } || devRows.any { !it.isSealed }
+        if (hasAnySealed && !hasAnyUnsealed) {
+            return
+        }
 
         val dayLen = ScreenTimeReconciler.dayLengthMs(localDate)
         // Invariant I3: Screen-on is the single source of truth; apps NEVER raise screen-on.
@@ -1214,37 +1337,89 @@ class AggregationAndCleanupEngine(
             return@withContext false
         }
 
-        val advanced = settingsStore.advanceSealedUntil(
-            newEpochMs = target,
+        val sealResult = sealAggregatedDataOlderThanTenDays(
+            nowMs = nowMs,
+            targetOverrideMs = target,
             markInitialSanitizeDone = ranInitialSanitize
         )
-        if (advanced) {
-            // Synchronously mark both measured (M) and recovered (H) rows sealed in one atomic transaction.
+        sealResult.watermarkAdvanced
+    }
+
+    /**
+     * Reads current sealing watermark and sealed/overdue row counts from the database.
+     */
+    suspend fun getSealStatus(
+        nowMs: Long = System.currentTimeMillis()
+    ): SealStatusSnapshot = withContext(Dispatchers.IO) {
+        val tenDayCutoffMs = TimeAndFormatUtils.startOfLocalDay(nowMs - RAW_SESSION_RETENTION_MS)
+        val sealedUntilMs = settingsStore.getCurrent().sealedUntilEpochMs
+        val uDao = db.usageDao()
+        SealStatusSnapshot(
+            sealedUntilEpochMs = sealedUntilMs,
+            sealedCutoffDate = if (sealedUntilMs > 0L) TimeAndFormatUtils.formatLocalDate(sealedUntilMs) else null,
+            sealedAppRows = uDao.countSealedHourlyApps(),
+            sealedDeviceRows = uDao.countSealedHourlyDevices(),
+            unsealedOverTenDaysAppRows = uDao.countUnsealedHourlyAppsBefore(tenDayCutoffMs),
+            unsealedOverTenDaysDeviceRows = uDao.countUnsealedHourlyDevicesBefore(tenDayCutoffMs),
+            earliestSealedDate = uDao.minSealedDeviceDate(),
+            latestSealedDate = uDao.maxSealedDeviceDate()
+        )
+    }
+
+    /**
+     * Unconditionally stamps `isSealed = 1` on all unified hourly app and device aggregate rows
+     * (both Measured M and Recovered H) strictly older than 10 days
+     * (`hourStartEpoch < startOfLocalDay(nowMs - 10 days)`), and monotonically advances the
+     * persistent `sealedUntilEpochMs` watermark.
+     *
+     * Sealed rows cannot be modified, deleted, repaired, or recalculated afterward.
+     */
+    suspend fun sealAggregatedDataOlderThanTenDays(
+        nowMs: Long = System.currentTimeMillis(),
+        targetOverrideMs: Long? = null,
+        markInitialSanitizeDone: Boolean = false
+    ): SealResult = withContext(Dispatchers.IO) {
+        val cutoffMs = targetOverrideMs ?: TimeAndFormatUtils.startOfLocalDay(nowMs - RAW_SESSION_RETENTION_MS)
+        val cutoffDate = TimeAndFormatUtils.formatLocalDate(cutoffMs)
+        var newlySealedApps = 0
+        var newlySealedDevs = 0
+        var advanced = false
+
+        aggregationMutex.withLock {
             db.withTransaction {
                 val uDao = db.usageDao()
-                val rDao = db.recoveredScreenDao()
-                uDao.sealMeasuredHourlyAppsBefore(target, nowMs)
-                uDao.sealMeasuredHourlyDevicesBefore(target, nowMs)
-                rDao.sealRecoveredHourlyAppsBefore(target, nowMs)
-                rDao.sealRecoveredHourlyDevicesBefore(target, nowMs)
+                newlySealedApps = uDao.sealMeasuredHourlyAppsBefore(cutoffMs, nowMs)
+                newlySealedDevs = uDao.sealMeasuredHourlyDevicesBefore(cutoffMs, nowMs)
             }
-            val sealedDate = TimeAndFormatUtils.formatLocalDate(target)
-            db.monitoringEventDao().insert(
-                MonitoringEventEntity(
-                    timestamp = nowMs,
-                    category = "SEAL",
-                    status = "OK",
-                    message = "Advanced sealed history watermark to $sealedDate (start of local day); locked M and H hourly rows."
-                )
+            advanced = settingsStore.advanceSealedUntil(
+                newEpochMs = cutoffMs,
+                markInitialSanitizeDone = markInitialSanitizeDone
             )
+            if (advanced || newlySealedApps > 0 || newlySealedDevs > 0) {
+                db.monitoringEventDao().insert(
+                    MonitoringEventEntity(
+                        timestamp = nowMs,
+                        category = "SEAL",
+                        status = "OK",
+                        message = "Sealed history older than 10 days (< $cutoffDate): locked $newlySealedApps app row(s) and $newlySealedDevs device row(s)."
+                    )
+                )
+            }
         }
-        advanced
+
+        SealResult(
+            cutoffMs = cutoffMs,
+            cutoffDate = cutoffDate,
+            newlySealedAppRows = newlySealedApps,
+            newlySealedDeviceRows = newlySealedDevs,
+            watermarkAdvanced = advanced
+        )
     }
 
     /**
      * Safely deletes expired temporary raw rows ONLY after aggregation and coverage-ledger flush:
      * - Raw foreground & screen sessions: retained 10 days (`RAW_SESSION_RETENTION_MS`)
-     * - Raw battery samples: retained 24 hours (`RAW_BATTERY_SAMPLE_RETENTION_MS`)
+     * - Raw battery samples: retained 10 days (`RAW_BATTERY_SAMPLE_RETENTION_MS`)
      * When [maxSessionCutoffMs] is supplied (e.g., sealing was deferred), raw session deletion is
      * clamped so unsealed expiring sessions are never removed before recovery/estimation succeed.
      * Never deletes permanent hourly/daily aggregates, battery sessions, or USB/charging history.
@@ -1289,7 +1464,7 @@ class AggregationAndCleanupEngine(
                     timestamp = nowMs,
                     category = "CLEANUP",
                     status = "OK",
-                    message = "Cleaned up $deletedTotal expired temporary raw rows (>10d sessions, >24h battery samples). Permanent summaries preserved."
+                    message = "Cleaned up $deletedTotal expired temporary raw rows (>10d sessions, >10d battery samples). Permanent summaries preserved."
                 )
             )
         }

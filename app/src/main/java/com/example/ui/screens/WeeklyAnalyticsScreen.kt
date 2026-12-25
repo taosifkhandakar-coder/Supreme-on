@@ -257,7 +257,12 @@ fun WeeklyAnalyticsScreen(
 
         // Active Sub-Tab Content
         when (activeSubTab) {
-            WeeklySubTab.OVERVIEW -> weeklyOverviewItems(overview = overview)
+            WeeklySubTab.OVERVIEW -> weeklyOverviewItems(
+                overview = overview,
+                isCurrentWeek = isCurrentWeek,
+                onSwipePreviousWeek = { controller.goToPreviousWeek() },
+                onSwipeNextWeek = { if (!isCurrentWeek) controller.goToNextWeek() }
+            )
 
             WeeklySubTab.WEEKDAYS -> weeklyWeekdaysItems(snapshot = dayBasedAvg)
 

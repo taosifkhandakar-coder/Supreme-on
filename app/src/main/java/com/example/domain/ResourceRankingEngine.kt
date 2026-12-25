@@ -143,7 +143,9 @@ data class AppCategoryRankItem(
     val formattedValue: String,
     val sharePct: Double?,
     val relativeFraction: Float,
-    val isRateMetric: Boolean
+    val isRateMetric: Boolean,
+    val belowOnBatteryThreshold: Boolean = false,
+    val totalUnranked: Int = 0
 )
 
 data class AppAllCategoryRankingsSnapshot(
@@ -153,11 +155,16 @@ data class AppAllCategoryRankingsSnapshot(
     val items: List<AppCategoryRankItem> = emptyList(),
     val rankingPointsValue: Double? = null,
     val rankingPointsRank: Int? = null,
-    val rankingPointsTotal: Int = 0
+    val rankingPointsTotal: Int = 0,
+    val totalQualifiedApps: Int = 0,
+    val totalUnrankedApps: Int = 0,
+    val onBatteryForegroundMs: Long = 0L,
+    val isQualifiedForRanking: Boolean = false,
+    val minOnBatteryForegroundMs: Long = ResourceRankingEngine.MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS
 )
 
 data class CategoryRankedAppEntry(
-    val rank: Int,
+    val rank: Int?,
     val packageName: String,
     val appName: String,
     val isSystemApp: Boolean,
@@ -165,7 +172,9 @@ data class CategoryRankedAppEntry(
     val sharePct: Double?,
     val relativeFraction: Float,
     val rawValue: Double,
-    val isRateMetric: Boolean
+    val isRateMetric: Boolean,
+    val isRanked: Boolean = true,
+    val onBatteryForegroundMs: Long = 0L
 )
 
 data class CategoryLeaderboardSnapshot(
@@ -173,12 +182,26 @@ data class CategoryLeaderboardSnapshot(
     val period: RankingPeriod,
     val apps: List<CategoryRankedAppEntry> = emptyList(),
     val formattedTotalValue: String? = null,
-    val isRateMetric: Boolean = false
+    val isRateMetric: Boolean = false,
+    val rankedCount: Int = 0,
+    val unrankedCount: Int = 0,
+    val minOnBatteryForegroundMs: Long = ResourceRankingEngine.MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS
 )
 
 object ResourceRankingEngine {
     /** Matches [TimeAndFormatUtils.formatBytes] where 1 MB = 1,048,576 bytes. */
     const val BYTES_PER_MB = 1_048_576.0
+
+    /**
+     * Minimum foreground time accumulated while on battery required for an app to qualify
+     * for ranking across all 11 category leaderboards.
+     */
+    const val MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS: Long = 10L * 60L * 1000L
+
+    fun isQualifiedForCategoryRanking(
+        onBatteryForegroundMs: Long,
+        minThresholdMs: Long = MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS
+    ): Boolean = onBatteryForegroundMs >= minThresholdMs.coerceAtLeast(0L)
 
     val builtInProfiles: List<RankingProfile> = emptyList()
 
@@ -552,8 +575,10 @@ object ResourceRankingEngine {
         coefficients: ResourceScoringCoefficients,
         effectiveCapacityMah: Double,
         includeSystemApps: Boolean = true,
-        appLabelResolver: (String) -> String = { it }
+        appLabelResolver: (String) -> String = { it },
+        minOnBatteryForegroundMs: Long = MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS
     ): AppAllCategoryRankingsSnapshot {
+        val safeMinMs = minOnBatteryForegroundMs.coerceAtLeast(0L)
         val eligibleRows = rows.filter { r ->
             val sysOk = includeSystemApps || r.isSystemApp != true || r.packageName == targetPackageName
             val wifiBytes = if (r.wifiRxBytes == null && r.wifiTxBytes == null) 0L else (r.wifiRxBytes ?: 0L) + (r.wifiTxBytes ?: 0L)
@@ -569,6 +594,10 @@ object ResourceRankingEngine {
         }
 
         val targetRow = eligibleRows.firstOrNull { it.packageName == targetPackageName }
+        val targetOnBatteryMs = targetRow?.onBatteryForegroundMs ?: 0L
+        val targetQualified = isQualifiedForCategoryRanking(targetOnBatteryMs, safeMinMs)
+        val totalQualifiedApps = eligibleRows.count { isQualifiedForCategoryRanking(it.onBatteryForegroundMs, safeMinMs) }
+        val totalUnrankedApps = (eligibleRows.size - totalQualifiedApps).coerceAtLeast(0)
         val rankedEntryByPkg = eligibleRows.associate { r ->
             val wifiBytes = if (r.wifiRxBytes == null && r.wifiTxBytes == null) null else (r.wifiRxBytes ?: 0L) + (r.wifiTxBytes ?: 0L)
             val mobBytes = if (r.mobileRxBytes == null && r.mobileTxBytes == null) null else (r.mobileRxBytes ?: 0L) + (r.mobileTxBytes ?: 0L)
@@ -584,23 +613,32 @@ object ResourceRankingEngine {
             r.packageName to computeEntry(meas, coefficients, rank = 0)
         }
 
+        val categoryComparator = compareByDescending<Pair<AppUsageSummaryRow, Double>> { it.second }
+            .thenByDescending { it.first.totalForegroundMs }
+            .thenBy { it.first.packageName }
+
         val categoryItems = AppCategoryRankId.entries.map { cat ->
             val isRate = cat == AppCategoryRankId.BATTERY_RATE || cat == AppCategoryRankId.AVG_POWER
-            val rankedList = eligibleRows.mapNotNull { r ->
+            val withValues = eligibleRows.mapNotNull { r ->
                 extractCategoryValue(r, cat, effectiveCapacityMah, rankedEntryByPkg[r.packageName]?.finalScore)?.let { v -> r to v }
-            }.sortedWith(
-                compareByDescending<Pair<AppUsageSummaryRow, Double>> { it.second }
-                    .thenByDescending { it.first.totalForegroundMs }
-                    .thenBy { it.first.packageName }
-            )
+            }
+            val (qualifiedRaw, unrankedRaw) = withValues.partition { isQualifiedForCategoryRanking(it.first.onBatteryForegroundMs, safeMinMs) }
+            val rankedList = qualifiedRaw.sortedWith(categoryComparator)
+            val unrankedList = unrankedRaw.sortedWith(categoryComparator)
 
             val idx = rankedList.indexOfFirst { it.first.packageName == targetPackageName }
             val rank = if (idx >= 0) idx + 1 else null
-            val targetValue = if (idx >= 0) rankedList[idx].second else targetRow?.let {
-                extractCategoryValue(it, cat, effectiveCapacityMah, rankedEntryByPkg[it.packageName]?.finalScore)
+            val unrankedIdx = unrankedList.indexOfFirst { it.first.packageName == targetPackageName }
+            val belowThreshold = unrankedIdx >= 0
+            val targetValue = when {
+                idx >= 0 -> rankedList[idx].second
+                unrankedIdx >= 0 -> unrankedList[unrankedIdx].second
+                else -> targetRow?.let {
+                    extractCategoryValue(it, cat, effectiveCapacityMah, rankedEntryByPkg[it.packageName]?.finalScore)
+                }
             }
-            val topValue = rankedList.firstOrNull()?.second ?: 0.0
-            val sumValue = rankedList.sumOf { it.second }
+            val topValue = rankedList.firstOrNull()?.second ?: unrankedList.firstOrNull()?.second ?: 0.0
+            val sumValue = withValues.sumOf { it.second }
 
             val sharePct = if (!isRate && targetValue != null && sumValue > 0.0) {
                 (targetValue / sumValue) * 100.0
@@ -617,7 +655,9 @@ object ResourceRankingEngine {
                 formattedValue = formatCategoryValue(targetRow, cat, targetValue),
                 sharePct = sharePct,
                 relativeFraction = relativeFraction,
-                isRateMetric = isRate
+                isRateMetric = isRate,
+                belowOnBatteryThreshold = belowThreshold,
+                totalUnranked = unrankedList.size
             )
         }
 
@@ -631,7 +671,12 @@ object ResourceRankingEngine {
             items = categoryItems,
             rankingPointsValue = targetPts,
             rankingPointsRank = ptsItem?.rank,
-            rankingPointsTotal = ptsItem?.totalRanked ?: 0
+            rankingPointsTotal = ptsItem?.totalRanked ?: 0,
+            totalQualifiedApps = totalQualifiedApps,
+            totalUnrankedApps = totalUnrankedApps,
+            onBatteryForegroundMs = targetOnBatteryMs,
+            isQualifiedForRanking = targetQualified,
+            minOnBatteryForegroundMs = safeMinMs
         )
     }
 
@@ -642,8 +687,10 @@ object ResourceRankingEngine {
         coefficients: ResourceScoringCoefficients,
         effectiveCapacityMah: Double,
         includeSystemApps: Boolean = true,
-        appLabelResolver: (String) -> String = { it }
+        appLabelResolver: (String) -> String = { it },
+        minOnBatteryForegroundMs: Long = MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS
     ): CategoryLeaderboardSnapshot {
+        val safeMinMs = minOnBatteryForegroundMs.coerceAtLeast(0L)
         val eligibleRows = rows.filter { r ->
             val sysOk = includeSystemApps || r.isSystemApp != true
             val wifiBytes = if (r.wifiRxBytes == null && r.wifiTxBytes == null) 0L else (r.wifiRxBytes ?: 0L) + (r.wifiTxBytes ?: 0L)
@@ -676,18 +723,21 @@ object ResourceRankingEngine {
         } else emptyMap()
 
         val isRate = category == AppCategoryRankId.BATTERY_RATE || category == AppCategoryRankId.AVG_POWER
-        val rankedList = eligibleRows.mapNotNull { r ->
+        val categoryComparator = compareByDescending<Pair<AppUsageSummaryRow, Double>> { it.second }
+            .thenByDescending { it.first.totalForegroundMs }
+            .thenBy { it.first.packageName }
+
+        val withValues = eligibleRows.mapNotNull { r ->
             extractCategoryValue(r, category, effectiveCapacityMah, rankedEntryByPkg[r.packageName]?.finalScore)?.let { v -> r to v }
-        }.sortedWith(
-            compareByDescending<Pair<AppUsageSummaryRow, Double>> { it.second }
-                .thenByDescending { it.first.totalForegroundMs }
-                .thenBy { it.first.packageName }
-        )
+        }
+        val (qualifiedRaw, unrankedRaw) = withValues.partition { isQualifiedForCategoryRanking(it.first.onBatteryForegroundMs, safeMinMs) }
+        val rankedList = qualifiedRaw.sortedWith(categoryComparator)
+        val unrankedList = unrankedRaw.sortedWith(categoryComparator)
 
-        val topValue = rankedList.firstOrNull()?.second ?: 0.0
-        val sumValue = rankedList.sumOf { it.second }
+        val topValue = rankedList.firstOrNull()?.second ?: unrankedList.firstOrNull()?.second ?: 0.0
+        val sumValue = withValues.sumOf { it.second }
 
-        val entries = rankedList.mapIndexed { idx, (row, rawVal) ->
+        val rankedEntries = rankedList.mapIndexed { idx, (row, rawVal) ->
             val resolvedName = row.appName?.takeIf { it.isNotBlank() } ?: appLabelResolver(row.packageName)
             val sharePct = if (!isRate && sumValue > 0.0) (rawVal / sumValue) * 100.0 else null
             val relFrac = if (topValue > 0.0) (rawVal / topValue).toFloat().coerceIn(0f, 1f) else 0f
@@ -700,11 +750,32 @@ object ResourceRankingEngine {
                 sharePct = sharePct,
                 relativeFraction = relFrac,
                 rawValue = rawVal,
-                isRateMetric = isRate
+                isRateMetric = isRate,
+                isRanked = true,
+                onBatteryForegroundMs = row.onBatteryForegroundMs
             )
         }
 
-        val totalFormatted = if (!isRate && rankedList.isNotEmpty()) {
+        val unrankedEntries = unrankedList.map { (row, rawVal) ->
+            val resolvedName = row.appName?.takeIf { it.isNotBlank() } ?: appLabelResolver(row.packageName)
+            val sharePct = if (!isRate && sumValue > 0.0) (rawVal / sumValue) * 100.0 else null
+            val relFrac = if (topValue > 0.0) (rawVal / topValue).toFloat().coerceIn(0f, 1f) else 0f
+            CategoryRankedAppEntry(
+                rank = null,
+                packageName = row.packageName,
+                appName = resolvedName,
+                isSystemApp = row.isSystemApp ?: false,
+                formattedValue = formatCategoryValue(row, category, rawVal),
+                sharePct = sharePct,
+                relativeFraction = relFrac,
+                rawValue = rawVal,
+                isRateMetric = isRate,
+                isRanked = false,
+                onBatteryForegroundMs = row.onBatteryForegroundMs
+            )
+        }
+
+        val totalFormatted = if (!isRate && withValues.isNotEmpty()) {
             when (category) {
                 AppCategoryRankId.FOREGROUND_TIME,
                 AppCategoryRankId.ON_BATTERY_TIME -> TimeAndFormatUtils.formatDurationSeconds(sumValue.toLong())
@@ -723,9 +794,12 @@ object ResourceRankingEngine {
         return CategoryLeaderboardSnapshot(
             category = category,
             period = period,
-            apps = entries,
+            apps = rankedEntries + unrankedEntries,
             formattedTotalValue = totalFormatted,
-            isRateMetric = isRate
+            isRateMetric = isRate,
+            rankedCount = rankedEntries.size,
+            unrankedCount = unrankedEntries.size,
+            minOnBatteryForegroundMs = safeMinMs
         )
     }
 

@@ -218,6 +218,9 @@ class AdvancedNetworkMonitor(
     @Volatile
     private var backupPaused: Boolean = false
 
+    @Volatile
+    private var screenOffPaused: Boolean = false
+
     private val wakeSamplingChannel = Channel<Unit>(Channel.CONFLATED)
     private var samplingJob: Job? = null
     private var defaultCallbackRegistered: Boolean = false
@@ -424,7 +427,7 @@ class AdvancedNetworkMonitor(
             lastWifiInfoFromCallback = null
             lastSignalStrength = null
             startCallbacksAndSamplingLocked()
-        } else {
+        } else if (!screenOffPaused && !backupPaused) {
             // Reconcile independent transport & telephony callbacks immediately when toggles change
             reconcileCallbacksLocked()
             val conn = inspectConnectivityState()
@@ -640,13 +643,13 @@ class AdvancedNetworkMonitor(
     }
 
     private fun startCallbacksAndSamplingLocked() {
+        if (backupPaused || screenOffPaused) return
         reconcileCallbacksLocked()
         scope.launch { publishSignalSnapshot() }
 
         samplingJob?.cancel()
-        if (backupPaused) return
         samplingJob = scope.launch {
-            while (isActive && !backupPaused && (isMasterEnabled || isOverlayPreviewEnabled)) {
+            while (isActive && !backupPaused && !screenOffPaused && (isMasterEnabled || isOverlayPreviewEnabled)) {
                 val now = System.currentTimeMillis()
                 val conn = inspectConnectivityState()
                 activeConnectionKey = conn.connectionKey
@@ -728,7 +731,7 @@ class AdvancedNetworkMonitor(
                     mobTxRaw != TrafficStats.UNSUPPORTED.toLong()
 
                 lifecycleMutex.withLock {
-                    if (backupPaused || (!isMasterEnabled && !isOverlayPreviewEnabled)) return@withLock
+                    if (backupPaused || screenOffPaused || (!isMasterEnabled && !isOverlayPreviewEnabled)) return@withLock
 
                     processTickLocked(
                         nowMs = now,
@@ -1261,10 +1264,57 @@ class AdvancedNetworkMonitor(
 
     fun resumeAfterBackupQuiesceIfEnabled() {
         backupPaused = false
-        if (!isMasterEnabled && !isOverlayPreviewEnabled) return
+        if (screenOffPaused || (!isMasterEnabled && !isOverlayPreviewEnabled)) return
         scope.launch {
             lifecycleMutex.withLock {
-                if (!backupPaused && (isMasterEnabled || isOverlayPreviewEnabled)) {
+                if (!backupPaused && !screenOffPaused && (isMasterEnabled || isOverlayPreviewEnabled)) {
+                    startCallbacksAndSamplingLocked()
+                    wakeSamplingChannel.trySend(Unit)
+                }
+            }
+        }
+    }
+
+    /**
+     * Pauses all network polling and OS connectivity/telephony callbacks while the screen is off
+     * and the device is NOT charging (saving battery). Resumes seamlessly when screen turns on OR
+     * when external charging power is connected while screen remains off.
+     */
+    suspend fun setScreenOffPaused(paused: Boolean) {
+        if (paused) {
+            if (screenOffPaused) return
+            screenOffPaused = true
+            val oldJob = samplingJob
+            samplingJob = null
+            oldJob?.cancel()
+            runCatching { oldJob?.join() }
+            lifecycleMutex.withLock {
+                val now = System.currentTimeMillis()
+                if (activeSessionId != null && activeSessionStatus.isOpen) {
+                    flushOpenBucketToPendingLocked(now)
+                    flushPendingDbSamplesLocked(now, force = true)
+                }
+                prevTotalRxBytes = null
+                prevTotalTxBytes = null
+                prevMobileRxBytes = null
+                prevMobileTxBytes = null
+                prevTickTimestampMs = 0L
+                nextSampleIsPostRecovery = true
+                unregisterNetworkCallbacks()
+                unregisterTelephonySignalCallbacks()
+            }
+        } else {
+            if (!screenOffPaused) return
+            screenOffPaused = false
+            if (backupPaused || (!isMasterEnabled && !isOverlayPreviewEnabled)) return
+            lifecycleMutex.withLock {
+                if (!screenOffPaused && !backupPaused && (isMasterEnabled || isOverlayPreviewEnabled)) {
+                    prevTotalRxBytes = null
+                    prevTotalTxBytes = null
+                    prevMobileRxBytes = null
+                    prevMobileTxBytes = null
+                    prevTickTimestampMs = 0L
+                    nextSampleIsPostRecovery = true
                     startCallbacksAndSamplingLocked()
                     wakeSamplingChannel.trySend(Unit)
                 }
@@ -1862,6 +1912,7 @@ class AdvancedNetworkMonitor(
     }
 
     private fun wakeSamplingAndSignal() {
+        if (backupPaused || screenOffPaused) return
         wakeSamplingChannel.trySend(Unit)
         scope.launch { publishSignalSnapshot() }
     }
@@ -1916,6 +1967,7 @@ class AdvancedNetworkMonitor(
      * enabled transports hold OS registrations — zero duplicate callbacks, zero wasted wakeups.
      */
     private fun reconcileCallbacksLocked() {
+        if (backupPaused || screenOffPaused) return
         val cm = connectivityManager ?: return
         val needDefault = isWifiMonitorEnabled || isMobileMonitorEnabled || isOverlayPreviewEnabled
         val needWifi = isWifiMonitorEnabled || isOverlayPreviewEnabled

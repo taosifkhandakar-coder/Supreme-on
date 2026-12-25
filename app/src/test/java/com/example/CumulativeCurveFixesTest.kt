@@ -145,4 +145,52 @@ class CumulativeCurveFixesTest {
         assertEquals(1_000_000.0, devSeries.totalValue, 0.001)
         assertEquals(1_000_000.0, appSeries.totalValue, 0.001)
     }
+
+    @Test
+    fun buildDeviceVsAppSeries_populatesPriorPeriodGhostPointsAndDelta() {
+        val prevDate = "2026-12-17"
+        val currDate = "2026-12-18"
+        val prevStartMs = TimeAndFormatUtils.parseLocalDateStartMs(prevDate, utc)
+        val currStartMs = TimeAndFormatUtils.parseLocalDateStartMs(currDate, utc)
+        val devRows = listOf(
+            HourlyDeviceAggregateEntity(
+                hourStartEpoch = prevStartMs + 3_600_000L,
+                localDate = prevDate, year = 2026, month = 12, dayOfMonth = 17, hourOfDay = 1,
+                screenOnMs = 500_000L, screenOffMs = 3_100_000L,
+                wholeDeviceDischargeMah = 50.0, screenOnDischargeMah = 40.0, screenOffDischargeMah = 10.0,
+                appAttributedMah = 40.0, unallocatedMah = 10.0, reconciliationAdjustmentMah = 0.0,
+                totalEnergyJ = 700.0, screenOffEnergyJ = 140.0,
+                wifiRxBytes = 500L, wifiTxBytes = 100L, mobileRxBytes = 200L, mobileTxBytes = 50L
+            ),
+            HourlyDeviceAggregateEntity(
+                hourStartEpoch = currStartMs + 3_600_000L,
+                localDate = currDate, year = 2026, month = 12, dayOfMonth = 18, hourOfDay = 1,
+                screenOnMs = 1_000_000L, screenOffMs = 2_600_000L,
+                wholeDeviceDischargeMah = 100.0, screenOnDischargeMah = 80.0, screenOffDischargeMah = 20.0,
+                appAttributedMah = 80.0, unallocatedMah = 20.0, reconciliationAdjustmentMah = 0.0,
+                totalEnergyJ = 1400.0, screenOffEnergyJ = 280.0,
+                wifiRxBytes = 1000L, wifiTxBytes = 200L, mobileRxBytes = 400L, mobileTxBytes = 100L
+            )
+        )
+        val window = resolveTimeFilter(
+            TimeFilterState(type = StandardTimePreset.DATE_RANGE, rangeStart = currDate, rangeEnd = currDate),
+            todayDate = "2026-12-19",
+            tz = utc
+        )
+        val (devSeries, _) = CumulativeCurveEngine.buildDeviceVsAppSeries(
+            window = window,
+            deviceHourly = devRows,
+            appHourly = emptyList(),
+            selectedPackageName = null,
+            metric = AppCumulativeMetric.SCREEN_TIME,
+            displayMode = ScreenTimeDisplayMode.COMPLETE,
+            todayDate = "2026-12-19",
+            tz = utc
+        )
+        assertTrue(devSeries.ghostPoints.size >= 2)
+        assertEquals(500_000.0, devSeries.previousTotalValue ?: 0.0, 0.001)
+        assertEquals(100.0, devSeries.deltaPct ?: 0.0, 0.01)
+        assertEquals(devSeries.startMs, devSeries.ghostPoints.first().timestampMs)
+        assertEquals(devSeries.endMs, devSeries.ghostPoints.last().timestampMs)
+    }
 }

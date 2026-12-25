@@ -163,6 +163,7 @@ data class SupremeSettings(
     val rankingMultiplierE: Double = 1.0,
     val rankingActiveProfileId: String = "",
     val rankingProfilesJson: String = "",
+    val rankingMinOnBatteryMinutes: Int = 10,
     // Optional Alerts
     val alertExcessiveScreenTimeMin: Int = 360,
     val alertHighAppUsageMin: Int = 120,
@@ -180,6 +181,7 @@ data class SupremeSettings(
     val lastCleanupDeletedRows: Int = 0,
     val screenTimeDisplayMode: String = "COMPLETE", // COMPLETE (measured-only) or FULL (measured + recovered)
     val includePreInstallHistory: Boolean = true,
+    val hideSystemAppsScreenTime: Boolean = true,
     val lastRecoveryEpochMs: Long = 0L,
     val lastRecoverySummary: String = "",
     val lastRecoveryEarliestEventMs: Long = 0L,
@@ -353,6 +355,7 @@ class SettingsStore(private val context: Context) {
         val RANKING_MULTIPLIER_E = doublePreferencesKey("ranking_multiplier_e")
         val RANKING_ACTIVE_PROFILE_ID = stringPreferencesKey("ranking_active_profile_id")
         val RANKING_PROFILES_JSON = stringPreferencesKey("ranking_profiles_json")
+        val RANKING_MIN_ON_BATTERY_MIN = intPreferencesKey("ranking_min_on_battery_min")
         val ALERT_SCREEN_TIME_MIN = intPreferencesKey("alert_screen_time_min")
         val ALERT_HIGH_APP_MIN = intPreferencesKey("alert_high_app_min")
         val ALERT_HIGH_TEMP_C = floatPreferencesKey("alert_high_temp_c")
@@ -374,6 +377,7 @@ class SettingsStore(private val context: Context) {
         val LAST_USAGE_RECONCILE_MS = longPreferencesKey("last_usage_reconcile_ms")
         val SCREEN_TIME_DISPLAY_MODE = stringPreferencesKey("screen_time_display_mode")
         val INCLUDE_PRE_INSTALL_HISTORY = booleanPreferencesKey("include_pre_install_history")
+        val HIDE_SYSTEM_APPS_SCREEN_TIME = booleanPreferencesKey("hide_system_apps_screen_time")
         val LAST_RECOVERY_EPOCH_MS = longPreferencesKey("last_recovery_epoch_ms")
         val LAST_RECOVERY_SUMMARY = stringPreferencesKey("last_recovery_summary")
         val LAST_RECOVERY_EARLIEST_EVENT_MS = longPreferencesKey("last_recovery_earliest_event_ms")
@@ -528,6 +532,7 @@ class SettingsStore(private val context: Context) {
             rankingMultiplierE = (p[Keys.RANKING_MULTIPLIER_E] ?: 1.0).let { if (it.isFinite() && it >= 0.0) it else 1.0 },
             rankingActiveProfileId = p[Keys.RANKING_ACTIVE_PROFILE_ID]?.trim().orEmpty(),
             rankingProfilesJson = p[Keys.RANKING_PROFILES_JSON] ?: "",
+            rankingMinOnBatteryMinutes = (p[Keys.RANKING_MIN_ON_BATTERY_MIN] ?: 10).coerceIn(0, 120),
             alertExcessiveScreenTimeMin = p[Keys.ALERT_SCREEN_TIME_MIN] ?: 360,
             alertHighAppUsageMin = p[Keys.ALERT_HIGH_APP_MIN] ?: 120,
             alertHighBatteryTempC = p[Keys.ALERT_HIGH_TEMP_C] ?: 42f,
@@ -543,6 +548,7 @@ class SettingsStore(private val context: Context) {
             lastCleanupDeletedRows = p[Keys.LAST_CLEANUP_ROWS] ?: 0,
             screenTimeDisplayMode = if (p[Keys.SCREEN_TIME_DISPLAY_MODE] == "FULL") "FULL" else "COMPLETE",
             includePreInstallHistory = p[Keys.INCLUDE_PRE_INSTALL_HISTORY] ?: true,
+            hideSystemAppsScreenTime = p[Keys.HIDE_SYSTEM_APPS_SCREEN_TIME] ?: true,
             lastRecoveryEpochMs = p[Keys.LAST_RECOVERY_EPOCH_MS] ?: 0L,
             lastRecoverySummary = p[Keys.LAST_RECOVERY_SUMMARY].orEmpty(),
             lastRecoveryEarliestEventMs = p[Keys.LAST_RECOVERY_EARLIEST_EVENT_MS] ?: 0L,
@@ -771,6 +777,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.RANKING_MULTIPLIER_E] = s.rankingMultiplierE.let { if (it.isFinite() && it >= 0.0) it else 1.0 }
             p[Keys.RANKING_ACTIVE_PROFILE_ID] = s.rankingActiveProfileId.trim()
             p[Keys.RANKING_PROFILES_JSON] = s.rankingProfilesJson
+            p[Keys.RANKING_MIN_ON_BATTERY_MIN] = s.rankingMinOnBatteryMinutes.coerceIn(0, 120)
             p[Keys.ALERT_SCREEN_TIME_MIN] = s.alertExcessiveScreenTimeMin
             p[Keys.ALERT_HIGH_APP_MIN] = s.alertHighAppUsageMin
             p[Keys.ALERT_HIGH_TEMP_C] = s.alertHighBatteryTempC
@@ -786,6 +793,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.LAST_CLEANUP_ROWS] = s.lastCleanupDeletedRows
             p[Keys.SCREEN_TIME_DISPLAY_MODE] = if (s.screenTimeDisplayMode == "FULL") "FULL" else "COMPLETE"
             p[Keys.INCLUDE_PRE_INSTALL_HISTORY] = s.includePreInstallHistory
+            p[Keys.HIDE_SYSTEM_APPS_SCREEN_TIME] = s.hideSystemAppsScreenTime
             p[Keys.LAST_RECOVERY_EPOCH_MS] = s.lastRecoveryEpochMs
             p[Keys.LAST_RECOVERY_SUMMARY] = s.lastRecoverySummary
             p[Keys.LAST_RECOVERY_EARLIEST_EVENT_MS] = s.lastRecoveryEarliestEventMs

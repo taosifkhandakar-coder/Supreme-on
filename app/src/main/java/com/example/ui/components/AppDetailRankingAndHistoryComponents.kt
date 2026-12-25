@@ -168,8 +168,14 @@ fun AppElevenCategoryRankingCard(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    val minRankMins = ((snapshot?.minOnBatteryForegroundMs ?: com.example.domain.ResourceRankingEngine.MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS) / 60_000L).toInt()
+                    val minRankText = if (minRankMins == 0) "no min" else "${minRankMins}m"
                     Text(
-                        text = "${selectedPeriod.label} • ${snapshot?.totalEvaluatedApps ?: 0} evaluated app(s)",
+                        text = if (snapshot != null && !snapshot.isQualifiedForRanking) {
+                            "${selectedPeriod.label} • Unranked (${TimeAndFormatUtils.formatDurationSeconds(snapshot.onBatteryForegroundMs)} / $minRankText on battery)"
+                        } else {
+                            "${selectedPeriod.label} • ${snapshot?.totalQualifiedApps ?: 0} ranked app(s)"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tc.textMuted
                     )
@@ -179,10 +185,16 @@ fun AppElevenCategoryRankingCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                bestItem?.rank?.let { bestRank ->
+                if (bestItem?.rank != null) {
+                    val bestRank = bestItem.rank
                     QualityTag(
                         text = "Best #$bestRank",
                         accent = if (bestRank <= 3) tc.amber else tc.emerald
+                    )
+                } else if (snapshot != null && !snapshot.isQualifiedForRanking) {
+                    QualityTag(
+                        text = "Unranked",
+                        accent = tc.textMuted
                     )
                 }
                 Icon(
@@ -352,9 +364,12 @@ fun AppElevenCategoryRankingCard(
                         color = tc.textMuted,
                         modifier = Modifier.padding(horizontal = 2.dp)
                     )
+                    val minRankMins = ((snapshot?.minOnBatteryForegroundMs ?: com.example.domain.ResourceRankingEngine.MIN_ON_BATTERY_FOREGROUND_FOR_RANKING_MS) / 60_000L).toInt()
+                    val minRankLabel = if (minRankMins == 0) "0m" else "${minRankMins}m"
                     items.forEach { item ->
                         AppCategoryRankRow(
                             item = item,
+                            minRankLabel = minRankLabel,
                             onClick = { onCategoryClick(item.category) }
                         )
                     }
@@ -367,6 +382,7 @@ fun AppElevenCategoryRankingCard(
 @Composable
 private fun AppCategoryRankRow(
     item: AppCategoryRankItem,
+    minRankLabel: String = "10m",
     onClick: () -> Unit
 ) {
     val tc = LocalTelemetryColors.current
@@ -435,7 +451,12 @@ private fun AppCategoryRankRow(
                     }
                 } else {
                     Text(
-                        text = if (item.isRateMetric && item.rank != null) "Rate metric" else "No activity",
+                        text = when {
+                            item.belowOnBatteryThreshold && item.isRateMetric -> "Rate • <$minRankLabel on battery"
+                            item.belowOnBatteryThreshold -> "Unranked • <$minRankLabel on battery"
+                            item.isRateMetric && item.rank != null -> "Rate metric"
+                            else -> "No activity"
+                        },
                         style = MonoValueSmall.copy(fontSize = 10.5.sp),
                         color = tc.textMuted,
                         maxLines = 1
@@ -446,7 +467,11 @@ private fun AppCategoryRankRow(
                 Text(
                     text = item.formattedValue,
                     style = MonoValueSmall.copy(fontWeight = FontWeight.Bold, fontSize = 13.sp),
-                    color = if (item.rank != null) accent else tc.textMuted,
+                    color = when {
+                        item.rank != null -> accent
+                        item.belowOnBatteryThreshold -> tc.textMuted
+                        else -> tc.textMuted
+                    },
                     maxLines = 1,
                     softWrap = false
                 )

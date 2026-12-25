@@ -74,15 +74,29 @@ class MhfParityAndCompletenessTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = createInMemoryDb(context)
         try {
+            val allTables = mutableSetOf<String>()
+            db.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type='table'").use { c ->
+                while (c.moveToNext()) allTables.add(c.getString(0))
+            }
+            assertFalse("Separate recovered_hourly_app_screen table must not exist in v11", allTables.contains("recovered_hourly_app_screen"))
+            assertFalse("Separate recovered_hourly_device_screen table must not exist in v11", allTables.contains("recovered_hourly_device_screen"))
+
             val mAppCols = tableColumns(db, "hourly_app_aggregates")
-            val hAppCols = tableColumns(db, "recovered_hourly_app_screen")
-            assertEquals("M and H hourly app tables must have exact equal column count (24)", 24, mAppCols.size)
-            assertEquals("M and H hourly app tables must match column count", mAppCols.size, hAppCols.size)
+            assertTrue(mAppCols.contains("totalForegroundMs"))
+            assertTrue(mAppCols.contains("recoveredForegroundMs"))
+            assertTrue(mAppCols.contains("recoveredAttributedMah"))
+            assertTrue(mAppCols.contains("recoveredWifiRxBytes"))
+            assertTrue(mAppCols.contains("recoveredMobileRxBytes"))
+            assertTrue(mAppCols.contains("recoveredQuality"))
 
             val mDevCols = tableColumns(db, "hourly_device_aggregates")
-            val hDevCols = tableColumns(db, "recovered_hourly_device_screen")
-            assertEquals("M and H hourly device tables must have exact equal column count (25)", 25, mDevCols.size)
-            assertEquals("M and H hourly device tables must match column count", mDevCols.size, hDevCols.size)
+            assertTrue(mDevCols.contains("screenOnMs"))
+            assertTrue(mDevCols.contains("recoveredScreenOnMs"))
+            assertTrue(mDevCols.contains("recoveredScreenOffMs"))
+            assertTrue(mDevCols.contains("recoveredWholeDeviceDischargeMah"))
+            assertTrue(mDevCols.contains("recoveredWifiRxBytes"))
+            assertTrue(mDevCols.contains("recoveredMobileRxBytes"))
+            assertTrue(mDevCols.contains("recoveredQuality"))
         } finally {
             db.close()
         }

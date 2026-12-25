@@ -245,13 +245,44 @@ class EstimationCoordinator(
                     config = config
                 )
 
-                val sealedUntilMs = settings.sealedUntilEpochMs
-                val sealedDateBoundary = if (sealedUntilMs > 0L) {
-                    TimeAndFormatUtils.formatLocalDate(sealedUntilMs)
-                } else null
+                val tenDayCutoffMs = TimeAndFormatUtils.startOfLocalDay(
+                    nowMs - AggregationAndCleanupEngine.RAW_SESSION_RETENTION_MS
+                )
+                // Always treat >10-day history as strictly protected so recalculation can never
+                // modify, delete, or recompute sealed or overdue recovered data. Only stamp the
+                // persistent seal marker directly on manual runs or after the initial sanitize
+                // lifecycle has completed; background startup runs must not prematurely advance
+                // sealedUntilEpochMs ahead of tryAdvanceSealWatermark().
+                if (reason == "manual" || settings.sealInitialSanitizeDone) {
+                    db.withTransaction {
+                        val uDao = db.usageDao()
+                        uDao.sealMeasuredHourlyAppsBefore(tenDayCutoffMs, nowMs)
+                        uDao.sealMeasuredHourlyDevicesBefore(tenDayCutoffMs, nowMs)
+                    }
+                }
+                val sealedUntilMs = maxOf(settings.sealedUntilEpochMs, tenDayCutoffMs)
+                val sealedDateBoundary = TimeAndFormatUtils.formatLocalDate(sealedUntilMs)
 
                 val recoveredApps = recDao.getAllRecoveredHourlyAppsSync()
                 val recoveredDevs = recDao.getAllRecoveredHourlyDeviceSync()
+                val sealedRecHourEpochs = (
+                    recoveredApps.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.hourStartEpoch } +
+                        recoveredDevs.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.hourStartEpoch }
+                    ).toSet()
+                val protectedHourEpochs = (
+                    sealedRecHourEpochs +
+                        measuredApps.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.hourStartEpoch } +
+                        measuredDevs.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.hourStartEpoch }
+                    ).toSet()
+                val protectedDatesWithSealedRows = (
+                    recoveredApps.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.localDate } +
+                        recoveredDevs.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.localDate } +
+                        measuredApps.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.localDate } +
+                        measuredDevs.filter { it.isSealed || it.hourStartEpoch < sealedUntilMs }.map { it.localDate }
+                    ).toSet()
+                val sealedNote = if (protectedHourEpochs.isNotEmpty()) {
+                    " (${protectedHourEpochs.size} sealed hour(s) protected)"
+                } else ""
 
                 // Track measured network availability INDEPENDENTLY per RX/TX field
                 val measuredWifiRxHours = measuredDevs.filter { it.wifiRxBytes != null }.mapTo(mutableSetOf()) { it.hourStartEpoch }
@@ -271,30 +302,31 @@ class EstimationCoordinator(
                     h !in measuredWifiRxHours || h !in measuredWifiTxHours ||
                         h !in measuredMobileRxHours || h !in measuredMobileTxHours
 
-                val tenDaysAgoHour = TimeAndFormatUtils.startOfLocalHour(
-                    (nowMs - AggregationAndCleanupEngine.RAW_SESSION_RETENTION_MS).coerceAtLeast(0L)
+                val nineDayWindow = ScreenTimeReconciler.computeNineDayWindow(
+                    nowMs = nowMs,
+                    sealedUntilEpochMs = sealedUntilMs
                 )
-                val netWindowStartHour = maxOf(tenDaysAgoHour, if (sealedUntilMs > 0L) sealedUntilMs else 0L)
+                val netWindowStartHour = TimeAndFormatUtils.startOfLocalHour(nineDayWindow.effectiveStartEpochMs)
                 val currentHour = TimeAndFormatUtils.startOfLocalHour(nowMs)
                 val targetHours = buildSet {
                     recoveredApps.forEach {
                         val h = it.hourStartEpoch
-                        if (!it.isSealed && h >= sealedUntilMs && isMissingAnyNetField(h)) add(h)
+                        if (!it.isSealed && h >= sealedUntilMs && h !in protectedHourEpochs && isMissingAnyNetField(h)) add(h)
                     }
                     recoveredDevs.forEach {
                         val h = it.hourStartEpoch
-                        if (!it.isSealed && h >= sealedUntilMs && isMissingAnyNetField(h)) add(h)
+                        if (!it.isSealed && h >= sealedUntilMs && h !in protectedHourEpochs && isMissingAnyNetField(h)) add(h)
                     }
                     measuredDevs.forEach {
                         val h = it.hourStartEpoch
-                        if (!it.isSealed && h in netWindowStartHour..currentHour && isMissingAnyNetField(h)) {
+                        if (!it.isSealed && h in netWindowStartHour..currentHour && h >= sealedUntilMs && h !in protectedHourEpochs && isMissingAnyNetField(h)) {
                             add(h)
                         }
                     }
                     if (osNetworkHistoryProvider != null && netWindowStartHour <= currentHour) {
                         var cursor = netWindowStartHour
                         while (cursor <= currentHour) {
-                            if (isMissingAnyNetField(cursor)) add(cursor)
+                            if (cursor >= sealedUntilMs && cursor !in protectedHourEpochs && isMissingAnyNetField(cursor)) add(cursor)
                             cursor += ScreenTimeReconciler.hourLengthMs(cursor)
                         }
                     }
@@ -314,8 +346,8 @@ class EstimationCoordinator(
                     } else emptyMap()
                     val netOnlyResult = if (osNetByHourOnly.isNotEmpty() || osNetByAppHourOnly.isNotEmpty()) {
                         EstimationEngine.buildOsNetworkOnlyResult(
-                            recoveredApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
-                            recoveredDevices = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
+                            recoveredApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs },
+                            recoveredDevices = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs },
                             osNetworkByAppHour = osNetByAppHourOnly,
                             osNetworkByHour = osNetByHourOnly,
                             packageUids = pkgUids,
@@ -329,28 +361,30 @@ class EstimationCoordinator(
                     } else null
 
                     val dur = (System.currentTimeMillis() - startWall).coerceAtLeast(0L)
-                    if (sealedDateBoundary == null) {
-                        estDao.deleteAllEstimatedData()
-                    } else {
-                        estDao.deleteEstimatedDataInRange(sealedDateBoundary, "9999-12-31")
-                    }
+                    estDao.deleteUnsealedEstimatedDataFrom(sealedUntilMs, sealedDateBoundary)
                     var netRowsWritten = 0
                     if (netOnlyResult != null && (netOnlyResult.appRows.isNotEmpty() || netOnlyResult.deviceRows.isNotEmpty())) {
+                        val safeAppsOnly = netOnlyResult.appRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+                        val safeDevsOnly = netOnlyResult.deviceRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
                         netRowsWritten = syncEstimatesAndNetworkIntoRecoveredTables(
                             recDao = recDao,
                             sealedUntilMs = sealedUntilMs,
-                            estApps = netOnlyResult.appRows,
-                            estDevs = netOnlyResult.deviceRows,
+                            protectedHourEpochs = protectedHourEpochs,
+                            estApps = safeAppsOnly,
+                            estDevs = safeDevsOnly,
                             nowMs = nowMs
                         )
-                        val appsByDate = netOnlyResult.appRows.groupBy { it.localDate }
-                        val devsByDate = netOnlyResult.deviceRows.groupBy { it.localDate }
+                        val appsByDate = safeAppsOnly.groupBy { it.localDate }
+                        val devsByDate = safeDevsOnly.groupBy { it.localDate }
                         val dailiesByDate = netOnlyResult.dailyRows.associateBy { it.localDate }
                         for (date in (appsByDate.keys + devsByDate.keys).sorted()) {
-                            if (sealedDateBoundary != null && date < sealedDateBoundary) continue
+                            if (date < sealedDateBoundary) continue
                             db.withTransaction {
-                                estDao.replaceDayEstimates(
+                                estDao.replaceUnsealedDayEstimates(
                                     localDate = date,
+                                    sealedUntilMs = sealedUntilMs,
+                                    protectedHourEpochs = protectedHourEpochs,
+                                    preserveExistingDailyRow = date in protectedDatesWithSealedRows,
                                     appRows = appsByDate[date].orEmpty(),
                                     deviceRows = devsByDate[date].orEmpty(),
                                     dailyRow = dailiesByDate[date],
@@ -380,7 +414,7 @@ class EstimationCoordinator(
                         appsProfiled = 0,
                         rowsWritten = netRowsWritten,
                         changedApps = 0,
-                        note = "Insufficient measured baseline (${profileSet.baselineDistinctDays} day(s), ${"%.2f".format(profileSet.weightedFgHours)}h weighted fg); recovered $netRowsWritten OS network row(s)."
+                        note = "Insufficient measured baseline (${profileSet.baselineDistinctDays} day(s), ${"%.2f".format(profileSet.weightedFgHours)}h weighted fg); recovered $netRowsWritten OS network row(s)$sealedNote."
                     )
                     return@runExclusiveMaintenance EstimationRunOutcome(
                         status = EstimationStatuses.INSUFFICIENT_BASELINE,
@@ -391,9 +425,9 @@ class EstimationCoordinator(
                         durationMs = dur,
                         trigger = reason,
                         message = if (netRowsWritten > 0) {
-                            "Insufficient battery baseline; recovered $netRowsWritten OS network row(s) into H."
+                            "Insufficient battery baseline; recovered $netRowsWritten OS network row(s) into H$sealedNote."
                         } else {
-                            "Insufficient measured baseline; Full mode shows recovered screen time only."
+                            "Insufficient measured baseline; Full mode shows recovered screen time only$sealedNote."
                         }
                     )
                 }
@@ -516,10 +550,12 @@ class EstimationCoordinator(
                 } else emptyMap()
 
                 // Estimate battery metrics deterministically; network totals come strictly from OS recovery above.
+                val unsealedRecApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+                val unsealedRecDevs = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
                 val result = EstimationEngine.estimateRecoveredHours(
                     profileSet = profileSet,
-                    recoveredApps = recoveredApps.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
-                    recoveredDevices = recoveredDevs.filter { !it.isSealed && it.hourStartEpoch >= sealedUntilMs },
+                    recoveredApps = unsealedRecApps,
+                    recoveredDevices = unsealedRecDevs,
                     osNetworkByAppHour = osNetworkMap,
                     osNetworkByHour = osNetworkByHour,
                     packageCategories = pkgCategories,
@@ -542,18 +578,10 @@ class EstimationCoordinator(
                 estDao.upsertAppProfiles(profileSet.appProfiles.values.toList())
                 estDao.upsertDeviceProfile(profileSet.deviceProfile)
 
-                val unsealedResultApps = if (sealedUntilMs > 0L) {
-                    result.appRows.filter { it.hourStartEpoch >= sealedUntilMs }
-                } else result.appRows
-                val unsealedResultDevs = if (sealedUntilMs > 0L) {
-                    result.deviceRows.filter { it.hourStartEpoch >= sealedUntilMs }
-                } else result.deviceRows
-                val unsealedResultTbApps = if (sealedUntilMs > 0L) {
-                    result.tbAppRows.filter { it.hourStartEpoch >= sealedUntilMs }
-                } else result.tbAppRows
-                val unsealedResultTbDevs = if (sealedUntilMs > 0L) {
-                    result.tbDeviceRows.filter { it.hourStartEpoch >= sealedUntilMs }
-                } else result.tbDeviceRows
+                val unsealedResultApps = result.appRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+                val unsealedResultDevs = result.deviceRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+                val unsealedResultTbApps = result.tbAppRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
+                val unsealedResultTbDevs = result.tbDeviceRows.filter { it.hourStartEpoch >= sealedUntilMs && it.hourStartEpoch !in protectedHourEpochs }
 
                 val appsByDate = unsealedResultApps.groupBy { it.localDate }
                 val devsByDate = unsealedResultDevs.groupBy { it.localDate }
@@ -564,9 +592,9 @@ class EstimationCoordinator(
                 val allRecoveredDates = (appsByDate.keys + devsByDate.keys).sorted()
                 val existingDates = estDao.getAllEstimatedDailySync().map { it.localDate }.toSet()
                 val orphanedDates = (existingDates - allRecoveredDates.toSet())
-                    .filter { sealedDateBoundary == null || it >= sealedDateBoundary }
+                    .filter { it >= sealedDateBoundary }
                 val writableDates = allRecoveredDates
-                    .filter { sealedDateBoundary == null || it >= sealedDateBoundary }
+                    .filter { it >= sealedDateBoundary }
 
                 var rowsWritten = 0
                 var timedOut = false
@@ -574,11 +602,21 @@ class EstimationCoordinator(
                 // Remove unsealed orphaned estimated dates that no longer have recovered data
                 for (orphan in orphanedDates) {
                     db.withTransaction {
-                        estDao.replaceDayEstimates(orphan, emptyList(), emptyList(), null, emptyList(), emptyList())
+                        estDao.replaceUnsealedDayEstimates(
+                            localDate = orphan,
+                            sealedUntilMs = sealedUntilMs,
+                            protectedHourEpochs = protectedHourEpochs,
+                            preserveExistingDailyRow = orphan in protectedDatesWithSealedRows,
+                            appRows = emptyList(),
+                            deviceRows = emptyList(),
+                            dailyRow = null,
+                            tbAppRows = emptyList(),
+                            tbDeviceRows = emptyList()
+                        )
                     }
                 }
 
-                // Atomic per-day REPLACE transactions for unsealed dates only
+                // Atomic per-day REPLACE transactions for unsealed dates/hours only
                 for (date in writableDates) {
                     if (System.currentTimeMillis() - startWall > timeBudgetMs && rowsWritten > 0) {
                         timedOut = true
@@ -589,9 +627,13 @@ class EstimationCoordinator(
                     val dTbApps = tbAppsByDate[date].orEmpty()
                     val dTbDevs = tbDevsByDate[date].orEmpty()
                     val dDaily = dailiesByDate[date]
+                    val preserveDaily = date in protectedDatesWithSealedRows
                     db.withTransaction {
-                        estDao.replaceDayEstimates(
+                        estDao.replaceUnsealedDayEstimates(
                             localDate = date,
+                            sealedUntilMs = sealedUntilMs,
+                            protectedHourEpochs = protectedHourEpochs,
+                            preserveExistingDailyRow = preserveDaily,
                             appRows = dApps,
                             deviceRows = dDevs,
                             dailyRow = dDaily,
@@ -599,13 +641,14 @@ class EstimationCoordinator(
                             tbDeviceRows = dTbDevs
                         )
                     }
-                    rowsWritten += dApps.size + dDevs.size + dTbApps.size + dTbDevs.size + (if (dDaily != null) 1 else 0)
+                    rowsWritten += dApps.size + dDevs.size + dTbApps.size + dTbDevs.size + (if (dDaily != null && !preserveDaily) 1 else 0)
                 }
 
                 // Sync recovered OS network bytes and estimated battery metrics directly into unsealed H rows.
                 syncEstimatesAndNetworkIntoRecoveredTables(
                     recDao = recDao,
                     sealedUntilMs = sealedUntilMs,
+                    protectedHourEpochs = protectedHourEpochs,
                     estApps = unsealedResultApps,
                     estDevs = unsealedResultDevs,
                     nowMs = nowMs
@@ -631,9 +674,9 @@ class EstimationCoordinator(
 
                 val statusStr = if (timedOut) OperationReportStatuses.WARNING else OperationReportStatuses.SUCCESS
                 val msg = if (timedOut) {
-                    "Updated $rowsWritten row(s) (${profileSet.appProfiles.size} apps); continuing remaining days next run."
+                    "Updated $rowsWritten row(s) (${profileSet.appProfiles.size} apps)$sealedNote; continuing remaining days next run."
                 } else {
-                    "Estimated $rowsWritten row(s) across ${allRecoveredDates.size} day(s) (${profileSet.appProfiles.size} apps profiled)."
+                    "Estimated $rowsWritten row(s) across ${writableDates.size} unsealed day(s) (${profileSet.appProfiles.size} apps profiled)$sealedNote."
                 }
                 writeEstimationReport(
                     status = statusStr,
@@ -780,12 +823,13 @@ class EstimationCoordinator(
     private suspend fun syncEstimatesAndNetworkIntoRecoveredTables(
         recDao: com.example.data.db.RecoveredScreenDao,
         sealedUntilMs: Long,
+        protectedHourEpochs: Set<Long> = emptySet(),
         estApps: List<com.example.data.db.EstimatedHourlyAppEntity>,
         estDevs: List<com.example.data.db.EstimatedHourlyDeviceEntity>,
         nowMs: Long
     ): Int {
         val touchedHours = (estApps.map { it.hourStartEpoch } + estDevs.map { it.hourStartEpoch })
-            .filter { it >= sealedUntilMs }
+            .filter { it >= sealedUntilMs && it !in protectedHourEpochs }
         if (touchedHours.isEmpty()) return 0
         val minH = touchedHours.minOrNull() ?: return 0
         val maxH = touchedHours.maxOrNull() ?: return 0
@@ -799,7 +843,7 @@ class EstimationCoordinator(
 
             val appsToUpsert = mutableListOf<RecoveredHourlyAppScreenEntity>()
             for (est in estApps) {
-                if (est.hourStartEpoch < sealedUntilMs) continue
+                if (est.hourStartEpoch < sealedUntilMs || est.hourStartEpoch in protectedHourEpochs) continue
                 val ex = existingApps[est.packageName to est.hourStartEpoch]
                 if (ex?.isSealed == true) continue
                 val hasEstBattery = est.attributedMah != null || est.attributedEnergyJ != null
@@ -858,7 +902,7 @@ class EstimationCoordinator(
 
             val devsToUpsert = mutableListOf<RecoveredHourlyDeviceScreenEntity>()
             for (est in estDevs) {
-                if (est.hourStartEpoch < sealedUntilMs) continue
+                if (est.hourStartEpoch < sealedUntilMs || est.hourStartEpoch in protectedHourEpochs) continue
                 val ex = existingDevs[est.hourStartEpoch]
                 if (ex?.isSealed == true) continue
                 val hasEstBattery = est.wholeDeviceDischargeMah != null || est.screenOffDischargeMah != null || est.totalEnergyJ != null

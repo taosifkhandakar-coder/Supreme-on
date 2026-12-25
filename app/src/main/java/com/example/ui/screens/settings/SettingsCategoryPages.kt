@@ -21,10 +21,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryStd
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
@@ -55,6 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -337,7 +341,14 @@ fun ScreenTimeRecoveryCategoryPage(
     onSelectMode: (ScreenTimeDisplayMode) -> Unit,
     onRunRecovery: () -> Unit,
     onTogglePreInstall: (Boolean) -> Unit,
+    onToggleHideSystemApps: (Boolean) -> Unit = {},
     onRecalculateEstimates: () -> Unit,
+    repairRunning: Boolean = false,
+    lastRepairSummary: String? = null,
+    onRepairLast7Days: () -> Unit = {},
+    sealStatus: com.example.domain.SealStatusSnapshot? = null,
+    sealingRunning: Boolean = false,
+    onSealOldDataNow: () -> Unit = {},
     onOpenUsageAccess: () -> Unit,
     onShowHelp: () -> Unit
 ) {
@@ -354,7 +365,9 @@ fun ScreenTimeRecoveryCategoryPage(
         onTogglePreInstall = onTogglePreInstall,
         onOpenUsageAccess = onOpenUsageAccess,
         onShowHelp = onShowHelp,
-        dailyDiagnosticsSummary = dailyDiagnosticsSummary
+        dailyDiagnosticsSummary = dailyDiagnosticsSummary,
+        hideSystemAppsScreenTime = settings.hideSystemAppsScreenTime,
+        onToggleHideSystemApps = onToggleHideSystemApps
     )
     TelemetryCard(borderColor = tc.amber.copy(alpha = 0.35f)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -362,7 +375,7 @@ fun ScreenTimeRecoveryCategoryPage(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Derived Usage Estimates", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = "Used only in Full mode • Measured baselines are strictly protected",
+                    text = "Used only in Full mode • Measured baselines & sealed history (>10d) are never recalculated",
                     style = MaterialTheme.typography.bodySmall,
                     color = tc.textMuted
                 )
@@ -406,6 +419,102 @@ fun ScreenTimeRecoveryCategoryPage(
                 Icon(Icons.Filled.Refresh, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
                 Spacer(Modifier.width(6.dp))
                 Text("Recalculate now", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+    TelemetryCard(borderColor = tc.cyan.copy(alpha = 0.35f)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GuruIconCircle(Icons.Filled.Build, tc.cyan, size = 32.dp, iconSize = 17.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Repair Last 7 Days", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "Recalculate, reconcile, re-recover, and rebuild per-app hourly aggregates (current day to 7 days back). Sealed history older than 10 days is never altered.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tc.textMuted
+                )
+            }
+        }
+        if (!lastRepairSummary.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = lastRepairSummary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = onRepairLast7Days,
+            enabled = !repairRunning && !estimationRunning,
+            colors = ButtonDefaults.buttonColors(containerColor = tc.cyan),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .semantics {
+                    contentDescription = "Repair last 7 days of hourly measured and recovered data"
+                }
+                .testTag("repair_last_7_days_button")
+        ) {
+            if (repairRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Repairing 7 days…", color = MaterialTheme.colorScheme.onPrimary)
+            } else {
+                Icon(Icons.Filled.Build, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
+                Spacer(Modifier.width(6.dp))
+                Text("Repair Last 7 Days", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+    TelemetryCard(borderColor = tc.emerald.copy(alpha = 0.35f)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GuruIconCircle(Icons.Filled.Lock, tc.emerald, size = 32.dp, iconSize = 17.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Sealed History (>10 Days)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "Permanently locks measured and recovered hourly rows older than 10 days so no repair, recalculation, or overwrite can alter them.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tc.textMuted
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        val sealedCutoff = sealStatus?.sealedCutoffDate
+            ?: settings.sealedUntilEpochMs.takeIf { it > 0L }?.let { TimeAndFormatUtils.formatLocalDate(it) }
+        GuruKvRow("Sealed before", sealedCutoff ?: "Not yet sealed")
+        GuruKvRow("Locked hourly rows", (sealStatus?.totalSealedRows ?: 0).toString())
+        val overdue = sealStatus?.totalUnsealedOverTenDaysRows ?: 0
+        GuruKvRow("Unsealed >10d rows", overdue.toString())
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onSealOldDataNow,
+            enabled = !sealingRunning && !repairRunning && !estimationRunning,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .semantics {
+                    contentDescription = "Seal aggregated history older than 10 days"
+                }
+                .testTag("seal_old_data_button")
+        ) {
+            if (sealingRunning) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = tc.emerald)
+                Spacer(Modifier.width(8.dp))
+                Text("Sealing…", color = tc.emerald)
+            } else {
+                Icon(Icons.Filled.Lock, contentDescription = null, tint = tc.emerald)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (overdue > 0) "Seal $overdue overdue row(s) now" else "Seal older than 10 days now",
+                    color = tc.emerald,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }
@@ -851,6 +960,70 @@ fun RankingsAlertsCategoryPage(
             text = "Optional custom-formula app leaderboard & achievements. Disabling suspends ranking calculations without stopping core monitors.",
             style = MaterialTheme.typography.bodySmall,
             color = tc.textMuted
+        )
+    }
+    TelemetryCard {
+        val currentMin = settings.rankingMinOnBatteryMinutes.coerceIn(0, 120)
+        val badgeText = if (currentMin == 0) "No min" else "${currentMin}m"
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                GuruIconCircle(Icons.Filled.Tune, tc.emerald, size = 32.dp, iconSize = 17.dp)
+                Column {
+                    Text("Min Time to Be Ranked", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Foreground on battery required for 11-category rankings",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tc.textMuted
+                    )
+                }
+            }
+            QualityTag(text = badgeText, accent = if (currentMin == 0) tc.amber else tc.emerald)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(0, 5, 10, 15, 30).forEach { preset ->
+                FilterChip(
+                    selected = currentMin == preset,
+                    onClick = { onUpdateSettings { it.copy(rankingMinOnBatteryMinutes = preset) } },
+                    label = { Text(if (preset == 0) "No min" else "${preset}m") },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("settings_ranking_min_preset_$preset")
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (currentMin == 0) {
+                "Every active app joins rankings immediately."
+            } else {
+                "Apps under ${currentMin}m on battery remain Unranked below ranked apps."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = tc.textMuted
+        )
+        Slider(
+            value = currentMin.coerceAtMost(60).toFloat(),
+            onValueChange = { v ->
+                val mins = v.toInt().coerceIn(0, 60)
+                onUpdateSettings { it.copy(rankingMinOnBatteryMinutes = mins) }
+            },
+            valueRange = 0f..60f,
+            steps = 59,
+            modifier = Modifier.testTag("settings_ranking_min_slider")
         )
     }
     ExpandableAdvancedCard("Ranking Weights (A–E)") {

@@ -213,7 +213,10 @@ fun UsageScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showModeSheet by remember { mutableStateOf(false) }
     var showRecoveryHelp by remember { mutableStateOf(false) }
-    var includeSystemApps by rememberSaveable { mutableStateOf(true) }
+    var includeSystemApps by rememberSaveable { mutableStateOf(!settings.hideSystemAppsScreenTime) }
+    LaunchedEffect(settings.hideSystemAppsScreenTime) {
+        includeSystemApps = !settings.hideSystemAppsScreenTime
+    }
     var sortOptionName by rememberSaveable { mutableStateOf(UsageSortOption.FOREGROUND_TIME.name) }
 
     LaunchedEffect(selectedMetric, settings.resourceRankingEnabled) {
@@ -320,18 +323,35 @@ fun UsageScreen(
     }
 
     // --- Time Totals ---
+    val hideSysInUsage = !includeSystemApps
+    val hiddenSysMsInRange = remember(mergedAppRows, hideSysInUsage) {
+        com.example.domain.SystemAppScreenTimeFilter.sumHiddenSystemMs(mergedAppRows, hideSysInUsage)
+    }
     val todayCommittedSot = todayRow?.screenOnMs ?: 0L
     val liveSotDelta = if (rangeIncludesToday) (todayScreenOnLiveMs - todayCommittedSot).coerceAtLeast(0L) else 0L
-    val totalScreenOnMs = dailyRows.sumOf { it.screenOnMs } + liveSotDelta
+    val rawTotalScreenOnMs = dailyRows.sumOf { it.screenOnMs } + liveSotDelta
+    val totalScreenOnMs = com.example.domain.SystemAppScreenTimeFilter.subtractHiddenDuration(
+        rawTotalScreenOnMs,
+        hiddenSysMsInRange
+    )
     val activeTimeDays = maxOf(
         dailyRows.count { it.screenOnMs > 0L || it.combinedAppForegroundMs > 0L },
         if (rangeIncludesToday && (todayScreenOnLiveMs > 0L || liveForeground.activeSessionElapsedMs > 0L)) 1 else 0
     )
     val dailyAvgSotMs = if (activeTimeDays > 0) totalScreenOnMs / activeTimeDays else 0L
-    val combinedFgMs = mergedAppRows.sumOf { it.totalForegroundMs }
+    val visibleTimeAppRows = remember(mergedAppRows, hideSysInUsage) {
+        mergedAppRows.filter {
+            !com.example.domain.SystemAppScreenTimeFilter.shouldHideFromScreenTime(
+                it.packageName,
+                it.isSystemApp,
+                hideSysInUsage
+            )
+        }
+    }
+    val combinedFgMs = visibleTimeAppRows.sumOf { it.totalForegroundMs }
     val combinedOnBatFgMs = mergedAppRows.sumOf { it.onBatteryForegroundMs }
-    val totalSessions = mergedAppRows.sumOf { it.sessionCount }
-    val timeActiveAppCount = mergedAppRows.count { it.totalForegroundMs > 0L }
+    val totalSessions = visibleTimeAppRows.sumOf { it.sessionCount }
+    val timeActiveAppCount = visibleTimeAppRows.count { it.totalForegroundMs > 0L }
 
     // --- Battery Used Totals ---
     val todayCommittedWholeMah = todayRow?.wholeDeviceDischargeMah ?: 0.0
@@ -541,7 +561,11 @@ fun UsageScreen(
 
     val filteredApps = remember(mergedAppRowsWithTrueBg, syncedRangeTrueBattery, searchQuery, includeSystemApps, selectedMetric, sortOption, effectiveCapacityMah, rangeRankingByPkg) {
         val base = mergedAppRowsWithTrueBg.filter { row ->
-            val sysOk = includeSystemApps || row.isSystemApp != true
+            val sysOk = includeSystemApps || !com.example.domain.SystemAppScreenTimeFilter.shouldHideFromScreenTime(
+                row.packageName,
+                row.isSystemApp,
+                hideSystemApps = true
+            )
             val label = row.appName ?: viewModel.getAppLabel(row.packageName)
             val matchQuery = searchQuery.isBlank() ||
                 label.contains(searchQuery, ignoreCase = true) ||
@@ -1075,7 +1099,10 @@ fun UsageScreen(
                             Text("Include system apps", style = MaterialTheme.typography.bodyMedium)
                             Switch(
                                 checked = includeSystemApps,
-                                onCheckedChange = { includeSystemApps = it },
+                                onCheckedChange = { checked ->
+                                    includeSystemApps = checked
+                                    viewModel.setHideSystemAppsScreenTime(!checked)
+                                },
                                 modifier = Modifier.testTag("usage_system_apps_switch")
                             )
                         }

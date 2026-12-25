@@ -80,7 +80,8 @@ class BackupAndExportManager(
     private val settingsStore: SettingsStore,
     private val telemetryBus: LiveTelemetryBus? = null,
     private val advancedNetworkMonitor: AdvancedNetworkMonitor? = null,
-    private val onRestoreCompleted: ((reason: String) -> Unit)? = null
+    private val onRestoreCompleted: ((reason: String) -> Unit)? = null,
+    private val onReconstructRecoveredAfterRestore: (suspend (reason: String, windowStartOverrideMs: Long) -> Boolean)? = null
 ) {
     companion object {
         const val CURRENT_BACKUP_FORMAT_VERSION = 3
@@ -352,6 +353,8 @@ class BackupAndExportManager(
                     put("monitoringSessionAppUsage", dataset.monitoringSessionAppUsage.size)
                     put("monitoringIntervalAppUsage", dataset.monitoringIntervalAppUsage.size)
                     put("measuredCoverageHours", dataset.measuredCoverageHours.size)
+                    put("recoveredCoverageHours", dataset.recoveredCoverageHours.size)
+                    put("recoveredAppCoverageHours", dataset.recoveredAppCoverageHours.size)
                     put("recoveredHourlyAppScreen", dataset.recoveredHourlyAppScreen.size)
                     put("recoveredHourlyDeviceScreen", dataset.recoveredHourlyDeviceScreen.size)
                     put("recoveredDailyScreen", dataset.recoveredDailyScreen.size)
@@ -648,8 +651,21 @@ class BackupAndExportManager(
 
                 suspend fun performAtomicRestore(): RestoreMergeReport {
                     val existing = IntelligentBackupMergeEngine.readExistingDataset(db)
+                    val restoreNowMs = System.currentTimeMillis()
                     val sealedUntil = settingsStore.getCurrent().sealedUntilEpochMs
-                    val plan = IntelligentBackupMergeEngine.planMerge(existing, incoming, sealedUntilEpochMs = sealedUntil)
+                    val nineDayWindow = ScreenTimeReconciler.computeNineDayWindow(
+                        nowMs = restoreNowMs,
+                        sealedUntilEpochMs = sealedUntil
+                    )
+                    val canReconstructFromR = onReconstructRecoveredAfterRestore != null &&
+                        com.example.monitoring.PermissionChecker.hasUsageAccess(context)
+                    val plan = IntelligentBackupMergeEngine.planMerge(
+                        existing = existing,
+                        incoming = incoming,
+                        sealedUntilEpochMs = sealedUntil,
+                        includeUnsealedRecovered = !canReconstructFromR,
+                        unsealedRecoveredCutoffMs = nineDayWindow.effectiveStartEpochMs
+                    )
 
                     // Execute atomic non-destructive merge inside a single Room transaction
                     val baseReport = IntelligentBackupMergeEngine.executeMerge(db, plan)
@@ -701,19 +717,8 @@ class BackupAndExportManager(
                         }
                     }
 
-                    // Reconcile unsealed recovered rows immediately against newly merged measured
-                    // hourly aggregates & coverage ledger. Sealed hours are strictly preserved.
-                    val reconcileDates = buildSet {
-                        addAll(baseReport.datesWithNewHourlyData)
-                        existing.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
-                        existing.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
-                        incoming.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
-                        incoming.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
-                    }
-                    if (reconcileDates.isNotEmpty()) {
-                        aggregationEngine.reconcileUnsealedRecoveredForDates(reconcileDates)
-                    }
-
+                    // Apply settings / merged install timestamp BEFORE reconstructing H = R \ M
+                    // so recovery scans the full restored history window.
                     var restoredSettingsCount = 0
                     var settingsApplied = false
                     settingsStore.update { cur ->
@@ -731,6 +736,41 @@ class BackupAndExportManager(
                         } else {
                             cur.copy(installEpochMs = mergedInstall)
                         }
+                    }
+
+                    val wipeCutoffMs = nineDayWindow.effectiveStartEpochMs
+                    val wipeCutoffDate = nineDayWindow.effectiveStartDate
+                    val reconstructDates = buildSet {
+                        addAll(baseReport.datesWithNewHourlyData)
+                        existing.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        existing.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        incoming.recoveredHourlyAppScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                        incoming.recoveredHourlyDeviceScreen.filter { !it.isSealed }.forEach { add(it.localDate) }
+                    }.filter { it >= nineDayWindow.startDate && it >= wipeCutoffDate }.toSet()
+
+                    var reconstructedFromR = false
+                    if (canReconstructFromR) {
+                        // Wipe ONLY unsealed H and stale unsealed estimates within the shared 9-day rebuild window
+                        // (10th day and older, plus all sealed records, remain completely untouched).
+                        val recDao = db.recoveredScreenDao()
+                        val estDao = db.estimationDao()
+                        recDao.deleteAllUnsealedRecoveredData(wipeCutoffMs, wipeCutoffDate)
+                        estDao.deleteUnsealedEstimatedData(wipeCutoffMs, wipeCutoffDate)
+                        ScreenTimeRecoveryEngine.rebuildRecoveredDailyForDate(
+                            date = wipeCutoffDate,
+                            recDao = recDao,
+                            usageDao = usageDao,
+                            sawDeviceScreenEvents = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P,
+                            nowMs = restoreNowMs
+                        )
+                        reconstructedFromR = runCatching {
+                            onReconstructRecoveredAfterRestore.invoke("restore_reconstruct_h", wipeCutoffMs)
+                        }.getOrDefault(false)
+                    }
+                    if (!reconstructedFromR && reconstructDates.isNotEmpty()) {
+                        // Fallback when Usage Access is unavailable: shrink unsealed H against M
+                        // conservatively within the 9-day window and wipe stale unsealed estimates.
+                        aggregationEngine.reconcileUnsealedRecoveredForDates(reconstructDates, nowMs = restoreNowMs)
                     }
 
                     val finalSummary = if (settingsApplied && restoredSettingsCount > 0) {
@@ -1074,7 +1114,7 @@ class BackupAndExportManager(
                 )
             } else emptyList()
 
-            val hourlyApp = if (has("hourly_app_aggregates")) queryList(sdb, "SELECT * FROM hourly_app_aggregates") { c ->
+            val unifiedHourlyApp = if (has("hourly_app_aggregates")) queryList(sdb, "SELECT * FROM hourly_app_aggregates") { c ->
                 HourlyAppAggregateEntity(
                     id = c.lng("id"),
                     packageName = c.str("packageName"),
@@ -1099,11 +1139,27 @@ class BackupAndExportManager(
                     isSealed = c.bool("isSealed"),
                     confidence = c.dblOrNull("confidence") ?: 1.0,
                     sourceTier = c.str("sourceTier", MeasurementQuality.MEASURED),
-                    updatedAtMs = c.lng("updatedAtMs")
+                    updatedAtMs = c.lng("updatedAtMs"),
+                    recoveredForegroundMs = c.lng("recoveredForegroundMs"),
+                    recoveredOnBatteryForegroundMs = c.lng("recoveredOnBatteryForegroundMs"),
+                    recoveredChargingForegroundMs = c.lng("recoveredChargingForegroundMs"),
+                    recoveredSessionCount = c.integer("recoveredSessionCount"),
+                    recoveredLaunchCount = c.integer("recoveredLaunchCount"),
+                    recoveredAttributedMah = c.dblOrNull("recoveredAttributedMah"),
+                    recoveredAttributedEnergyJ = c.dblOrNull("recoveredAttributedEnergyJ"),
+                    recoveredWifiRxBytes = c.lngOrNull("recoveredWifiRxBytes"),
+                    recoveredWifiTxBytes = c.lngOrNull("recoveredWifiTxBytes"),
+                    recoveredMobileRxBytes = c.lngOrNull("recoveredMobileRxBytes"),
+                    recoveredMobileTxBytes = c.lngOrNull("recoveredMobileTxBytes"),
+                    recoveredQuality = c.str("recoveredQuality", ""),
+                    recoveredConfidence = c.dblOrNull("recoveredConfidence") ?: 0.0,
+                    recoveredSourceTier = c.str("recoveredSourceTier", ""),
+                    recoveredUpdatedAtMs = c.lng("recoveredUpdatedAtMs")
                 )
             } else emptyList()
+            val hourlyApp = unifiedHourlyApp.filter { it.hasMeasuredData }
 
-            val hourlyDev = if (has("hourly_device_aggregates")) queryList(sdb, "SELECT * FROM hourly_device_aggregates") { c ->
+            val unifiedHourlyDev = if (has("hourly_device_aggregates")) queryList(sdb, "SELECT * FROM hourly_device_aggregates") { c ->
                 HourlyDeviceAggregateEntity(
                     hourStartEpoch = c.lng("hourStartEpoch"),
                     localDate = c.str("localDate"),
@@ -1129,9 +1185,27 @@ class BackupAndExportManager(
                     isSealed = c.bool("isSealed"),
                     osScreenOnMs = c.lng("osScreenOnMs"),
                     confidence = c.dblOrNull("confidence") ?: 1.0,
-                    updatedAtMs = c.lng("updatedAtMs")
+                    updatedAtMs = c.lng("updatedAtMs"),
+                    recoveredScreenOnMs = c.lng("recoveredScreenOnMs"),
+                    recoveredScreenOffMs = c.lng("recoveredScreenOffMs"),
+                    recoveredWholeDeviceDischargeMah = c.dblOrNull("recoveredWholeDeviceDischargeMah"),
+                    recoveredScreenOnDischargeMah = c.dblOrNull("recoveredScreenOnDischargeMah"),
+                    recoveredScreenOffDischargeMah = c.dblOrNull("recoveredScreenOffDischargeMah"),
+                    recoveredAppAttributedMah = c.dblOrNull("recoveredAppAttributedMah"),
+                    recoveredUnallocatedMah = c.dblOrNull("recoveredUnallocatedMah"),
+                    recoveredReconciliationAdjustmentMah = c.dblOrNull("recoveredReconciliationAdjustmentMah"),
+                    recoveredTotalEnergyJ = c.dblOrNull("recoveredTotalEnergyJ"),
+                    recoveredScreenOffEnergyJ = c.dblOrNull("recoveredScreenOffEnergyJ"),
+                    recoveredWifiRxBytes = c.lngOrNull("recoveredWifiRxBytes"),
+                    recoveredWifiTxBytes = c.lngOrNull("recoveredWifiTxBytes"),
+                    recoveredMobileRxBytes = c.lngOrNull("recoveredMobileRxBytes"),
+                    recoveredMobileTxBytes = c.lngOrNull("recoveredMobileTxBytes"),
+                    recoveredQuality = c.str("recoveredQuality", ""),
+                    recoveredConfidence = c.dblOrNull("recoveredConfidence") ?: 0.0,
+                    recoveredUpdatedAtMs = c.lng("recoveredUpdatedAtMs")
                 )
             } else emptyList()
+            val hourlyDev = unifiedHourlyDev.filter { it.hasMeasuredData }
 
             val daily = if (has("daily_aggregates")) queryList(sdb, "SELECT * FROM daily_aggregates") { c ->
                 DailyAggregateEntity(
@@ -1684,6 +1758,82 @@ class BackupAndExportManager(
                 )
             } else emptyList()
 
+            val unifiedRecApps = unifiedHourlyApp.filter { it.hasRecoveredData }.map { u ->
+                RecoveredHourlyAppScreenEntity(
+                    id = u.id,
+                    packageName = u.packageName,
+                    hourStartEpoch = u.hourStartEpoch,
+                    localDate = u.localDate,
+                    year = u.year,
+                    month = u.month,
+                    dayOfMonth = u.dayOfMonth,
+                    hourOfDay = u.hourOfDay,
+                    totalForegroundMs = u.recoveredForegroundMs,
+                    onBatteryForegroundMs = u.recoveredOnBatteryForegroundMs,
+                    chargingForegroundMs = u.recoveredChargingForegroundMs,
+                    sessionCount = u.recoveredSessionCount,
+                    launchCount = u.recoveredLaunchCount,
+                    attributedMah = u.recoveredAttributedMah,
+                    attributedEnergyJ = u.recoveredAttributedEnergyJ,
+                    wifiRxBytes = u.recoveredWifiRxBytes,
+                    wifiTxBytes = u.recoveredWifiTxBytes,
+                    mobileRxBytes = u.recoveredMobileRxBytes,
+                    mobileTxBytes = u.recoveredMobileTxBytes,
+                    measurementQuality = u.recoveredQuality.ifEmpty { MeasurementQuality.RECOVERED },
+                    isSealed = u.isSealed,
+                    confidence = u.recoveredConfidence,
+                    sourceTier = u.recoveredSourceTier.ifEmpty { EstimationSourceTiers.RECOVERY_MODEL },
+                    updatedAtMs = u.recoveredUpdatedAtMs
+                )
+            }
+            val unifiedRecDevs = unifiedHourlyDev.filter { it.hasRecoveredData }.map { u ->
+                RecoveredHourlyDeviceScreenEntity(
+                    hourStartEpoch = u.hourStartEpoch,
+                    localDate = u.localDate,
+                    year = u.year,
+                    month = u.month,
+                    dayOfMonth = u.dayOfMonth,
+                    hourOfDay = u.hourOfDay,
+                    screenOnMs = u.recoveredScreenOnMs,
+                    screenOffMs = u.recoveredScreenOffMs,
+                    wholeDeviceDischargeMah = u.recoveredWholeDeviceDischargeMah,
+                    screenOnDischargeMah = u.recoveredScreenOnDischargeMah,
+                    screenOffDischargeMah = u.recoveredScreenOffDischargeMah,
+                    appAttributedMah = u.recoveredAppAttributedMah,
+                    unallocatedMah = u.recoveredUnallocatedMah,
+                    reconciliationAdjustmentMah = u.recoveredReconciliationAdjustmentMah,
+                    totalEnergyJ = u.recoveredTotalEnergyJ,
+                    screenOffEnergyJ = u.recoveredScreenOffEnergyJ,
+                    wifiRxBytes = u.recoveredWifiRxBytes,
+                    wifiTxBytes = u.recoveredWifiTxBytes,
+                    mobileRxBytes = u.recoveredMobileRxBytes,
+                    mobileTxBytes = u.recoveredMobileTxBytes,
+                    quality = u.recoveredQuality.ifEmpty { MeasurementQuality.RECOVERED },
+                    isSealed = u.isSealed,
+                    osScreenOnMs = u.osScreenOnMs,
+                    confidence = u.recoveredConfidence,
+                    updatedAtMs = u.recoveredUpdatedAtMs
+                )
+            }
+            val mergedRecApps = buildList {
+                val seen = mutableSetOf<Pair<String, Long>>()
+                for (r in unifiedRecApps) {
+                    if (seen.add(r.packageName to r.hourStartEpoch)) add(r)
+                }
+                for (r in recoveredApps) {
+                    if (seen.add(r.packageName to r.hourStartEpoch)) add(r)
+                }
+            }
+            val mergedRecDevs = buildList {
+                val seen = mutableSetOf<Long>()
+                for (r in unifiedRecDevs) {
+                    if (seen.add(r.hourStartEpoch)) add(r)
+                }
+                for (r in recoveredDevs) {
+                    if (seen.add(r.hourStartEpoch)) add(r)
+                }
+            }
+
             return BackupDataset(
                 appIdentities = apps,
                 rawForegroundSessions = rawFg,
@@ -1708,8 +1858,8 @@ class BackupAndExportManager(
                 measuredCoverageHours = measuredCoverage,
                 recoveredCoverageHours = recoveredCoverage,
                 recoveredAppCoverageHours = recoveredAppCoverage,
-                recoveredHourlyAppScreen = recoveredApps,
-                recoveredHourlyDeviceScreen = recoveredDevs,
+                recoveredHourlyAppScreen = mergedRecApps,
+                recoveredHourlyDeviceScreen = mergedRecDevs,
                 recoveredDailyScreen = recoveredDaily,
                 estimatedHourlyApps = estimatedApps,
                 estimatedHourlyDevices = estimatedDevs,

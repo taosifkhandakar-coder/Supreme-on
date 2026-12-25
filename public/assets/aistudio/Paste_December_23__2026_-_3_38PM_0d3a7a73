@@ -1,0 +1,1081 @@
+SUPREME ON — FINAL IMPLEMENTATION SPECIFICATION
+
+Unified Measured + Recovered Hourly Aggregation, Recovery, Backup, Restore, Repair and Full-Application Integration
+
+1. Primary Objective
+
+Implement the complete redesign of Supreme ON's measurement, historical recovery, hourly aggregation, backup, restoration, reconciliation, data retention, repair and analytics systems according to this specification.
+
+My priority is:
+
+Completeness over accuracy, but I never want unreasonable overestimation.
+
+If historical activity can reasonably be reconstructed, preserve it rather than unnecessarily discarding it because exact measurement is unavailable.
+
+However:
+
+- Never count the same activity twice.
+- Never create impossible hourly attribution totals.
+- Never overwrite, corrupt or silently replace measured data with recovered data.
+- Never falsely claim uncertain data is exact.
+- Preserve existing working functionality.
+- Maintain an identifiable distinction between measured and recovered contributions.
+
+Do not simplify these requirements or substitute a fundamentally different architecture.
+
+First inspect the entire existing project, understand the current implementation and its dependencies, and then prepare the implementation plan.
+
+2. Fundamental Mathematical Model
+
+There must be two display modes.
+
+COMPLETE mode:
+
+Displays measured data only.
+
+FULL mode:
+
+Displays measured data plus recovered missing historical data.
+
+Definitions:
+
+- F = Full completeness data.
+- M = Complete measured hourly aggregated data.
+- H = Recovered hourly aggregated data.
+- R = Historical raw information available for recovery.
+
+The intended relationship is:
+
+F = M + H
+
+Where:
+
+H = (M ∪ R) \ M
+
+Equivalently:
+
+H = R \ M = R ∩ Mᶜ
+
+Apply this relationship at the activity and coverage level, not merely by subtracting hourly duration totals.
+
+Recovery must identify historical activity that the normal measurement method missed.
+
+When exact interval information is unavailable, use reasonable reconstruction and available coverage information. Preserve reasonable historical information without producing unreasonable estimates.
+
+Critical requirement: FULL mode must never contain duplicate contributions from the same underlying activity.
+
+3. Unified Hourly Aggregation Architecture
+
+Measured and recovered hourly application aggregation must share ONE canonical hourly application aggregation table.
+
+Do not maintain two independent competing final hourly application aggregation systems.
+
+Every application/hour record must have separate measured and recovered columns.
+
+Example:
+
+Hour: 11:00:00
+
+Application: YouTube
+
+Measured contribution:
+
+- Screen time: 40 minutes.
+- Battery mAh: measured value.
+- Wi-Fi: measured value.
+- Mobile data: measured value.
+- Other supported measured metrics.
+
+Recovered contribution:
+
+- Screen time: 20 minutes.
+- Battery mAh: estimated using appropriate measured-data baselines.
+- Wi-Fi: OS-reported recovered value.
+- Mobile data: OS-reported recovered value.
+- Other supported recovered metrics.
+
+FULL result:
+
+- Screen time: 60 minutes.
+- Battery mAh: measured + estimated recovered mAh.
+- Wi-Fi: measured + recovered Wi-Fi.
+- Mobile data: measured + recovered mobile data.
+
+Database requirements:
+
+- Preserve measured and recovered contributions independently.
+- Never overwrite measured columns while updating recovered columns.
+- Never add recovered contributions directly into measured columns.
+- Never create duplicate application/hour records.
+- Use stable application/hour identities and appropriate uniqueness constraints.
+- Ensure atomic updates of both contributions and their supporting coverage information.
+
+Raw measurement events, recovery evidence, battery samples and coverage records must remain in their appropriate storage structures.
+
+Sharing one hourly aggregation table does not mean forcing every raw record into that table.
+
+4. Metrics That Must Be Recovered or Estimated
+
+Historical activity recovery:
+
+- Device screen-on time.
+- Device screen-off time.
+- Application foreground time.
+- Foreground session count.
+- Mobile data usage.
+- Wi-Fi data usage.
+
+Recovered resource estimation:
+
+- Battery consumption in mAh.
+- Energy in Wh/Joules.
+- Power in Watts.
+- Other existing battery/resource metrics supported by Supreme ON.
+
+Recovered battery and energy values must be estimated using appropriate measured-data baselines from M.
+
+Requirements:
+
+- Preserve measured battery attribution.
+- Keep recovered estimates independently identifiable.
+- Recalculate estimates when their measured baselines change within the open period.
+- Avoid unreasonable overestimation.
+- Account for foreground and background activity characteristics.
+- Do not assign arbitrary foreground energy consumption to background-only network usage.
+- Do not fabricate precise measurements where supporting evidence is insufficient.
+
+5. Strict Foreground Attribution Rules
+
+This is one of the highest-priority requirements.
+
+Supreme ON must attribute screen-on time to only ONE foreground application at any given time.
+
+For every hourly bucket:
+
+Sum of all applications' FULL foreground time must never exceed available screen-on time.
+
+Example:
+
+11:00–12:00:
+
+- YouTube: 30 minutes.
+- Chrome: 20 minutes.
+- Facebook: 10 minutes.
+
+Total: 60 minutes.
+
+An impossible result such as 1 hour and 5 minutes must never occur.
+
+If screen-on time is measured but foreground application attribution is missing or incomplete, recover the missing attribution.
+
+Do not interpret measured screen-on coverage as proof that foreground application coverage is complete.
+
+Requirements:
+
+- Reconstruct missing foreground intervals.
+- Use Android UsageEvents and other available historical evidence.
+- Maintain a single-owner foreground timeline.
+- Resolve overlapping recovered and measured intervals.
+- Never double-count simultaneous foreground events.
+- Never artificially assign extra foreground time beyond available screen-on time.
+
+If the actual foreground application cannot reasonably be identified, use an explicit System/Unknown attribution category rather than inventing an application or discarding known screen-on duration.
+
+Objective: No reasonably recoverable screen-on time should remain without corresponding foreground attribution.
+
+6. System UI and System Launcher Attribution Correction
+
+The supplied screenshot contains:
+
+- System UI: "com.android.systemui"
+- Recovered foreground time: 56m 54s.
+- Measured foreground time: 0s.
+- Recovered sessions: 10.
+
+I inspected the current source code.
+
+"InputMethodFilter.kt" already excludes "com.android.systemui" from the ignored-system-overlay package list used by foreground recovery.
+
+"NetworkAndUsageStatsReader.readUsageRecoverySnapshot()" applies this exclusion when reading historical foreground events.
+
+However, the existing backup merge path can import old recovered hourly application rows without applying the exclusion.
+
+The existing recovery merge can also preserve old sealed records.
+
+Consequently, old or restored invalid System UI foreground contributions can survive and appear in FULL mode.
+
+Correct this comprehensively.
+
+Apply foreground eligibility validation consistently at:
+
+1. Live foreground measurement.
+2. Accessibility foreground resolution.
+3. Android UsageEvents recovery.
+4. Historical recovery merging.
+5. Existing recovered database records.
+6. Backup import.
+7. Restore reconciliation.
+8. Legacy schema migration.
+9. Manual historical repair.
+10. Application summary generation.
+11. Application ranking and details.
+12. Weekly analytics.
+
+Specific rules:
+
+- "com.android.systemui" must not be treated as an ordinary foreground application.
+- Status-bar, navigation-bar, notification-shade, volume-popup and other transient system-interface activity must not become independent foreground application time.
+- Existing invalid System UI recovered foreground records must be identified and repaired.
+- Do not allow sealed or legacy records to bypass the exclusion when they are being migrated or imported.
+- Do not arbitrarily transfer System UI time to System Launcher.
+- Where possible, reconstruct the underlying real foreground application.
+- Otherwise, use System/Unknown attribution when the device screen-on time is known.
+- Do not discard legitimate OS-reported network data merely because its package belongs to a system component.
+- Keep device-level system resource information separate from ordinary foreground application attribution.
+
+System Launcher is different.
+
+For example, "com.miui.home" is a legitimate launcher.
+
+When the user is actually interacting with the home screen, its foreground time may be attributed to System Launcher.
+
+Do not blanket-exclude legitimate launcher activity while filtering transient System UI activity.
+
+7. Background Network Attribution
+
+Mobile data and Wi-Fi must be handled independently from foreground screen time.
+
+Applications can consume network data while the phone screen is off.
+
+Supreme ON pauses normal monitoring during screen-off periods. Therefore, historical network activity must be reconstructed retroactively using OS-reported statistics.
+
+Requirements:
+
+- Recover mobile data even when no foreground activity exists.
+- Recover Wi-Fi data even when no foreground activity exists.
+- Attribute network usage to the correct application.
+- Attribute network usage to the correct hourly timeline.
+- Support screen-off network usage.
+- Do not create artificial foreground time from network usage.
+- Do not force network usage into an unrelated foreground session.
+- Preserve measured and recovered network contributions independently.
+
+If an application has no measurement coverage or measured data for a particular timeline, but historical recovery identifies activity there, recover it.
+
+A lack of coverage must never automatically mean zero usage.
+
+Retain the existing live network monitoring feature and its independent user-controlled operation. Historical recovery and FULL-mode aggregation must not unintentionally change or disable the live monitor.
+
+8. Complete Coverage Ledger
+
+A complete, unambiguous coverage ledger must be created and preserved.
+
+Every complete backup must include the coverage ledger.
+
+The ledger must contain sufficient information to establish:
+
+- Application identity.
+- Hourly timestamp.
+- Covered time intervals.
+- Measured coverage.
+- Recovered coverage.
+- Screen-on coverage.
+- Screen-off coverage.
+- Foreground application coverage.
+- Mobile data coverage.
+- Wi-Fi data coverage.
+- Metric-specific coverage.
+- Exact versus duration-only coverage.
+- Data source and provenance.
+- Relevant counter baselines and boundaries.
+- Open/sealed status.
+
+Coverage must be metric-specific.
+
+For example, measured screen-on coverage does not automatically establish measured application foreground coverage.
+
+Similarly, screen-time coverage does not establish complete network coverage.
+
+Requirements:
+
+- Preserve the ledger during aggregation and cleanup.
+- Include it in backup.
+- Restore it during backup restoration.
+- Migrate available historical coverage during schema migration.
+- Rebuild it during repair when sufficient raw evidence exists.
+- Never falsely convert incomplete or duration-only coverage into exact interval coverage.
+- Preserve coverage provenance after merging different backups.
+
+9. Ten-Day Modification and Retention Policy
+
+All measured and recovered hourly data must remain open for modification, repair, reconciliation and recalculation for ten days from the respective hourly timestamps.
+
+Before ten days expire:
+
+No corresponding hourly record may be sealed.
+
+The following must remain eligible for modification:
+
+- Measured hourly aggregation.
+- Recovered hourly aggregation.
+- Coverage ledgers.
+- Application foreground attribution.
+- Screen-on/screen-off attribution.
+- Recovered battery estimates.
+- Recovered energy estimates.
+- Hourly application summaries.
+- Daily summaries.
+- Other dependent aggregation records.
+
+After ten days:
+
+The corresponding hourly data must be permanently sealed.
+
+Sealed data must:
+
+- Never be silently modified.
+- Remain permanently stored in SQLite.
+- Remain available for historical reporting.
+- Preserve measured/recovered distinctions.
+- Be protected against ordinary recovery, repair and recalculation operations.
+
+Calculate the ten-day window independently for every hourly timestamp.
+
+Do not use a global sealing watermark that prematurely seals newer records.
+
+No record may be sealed before its individual ten-day period expires.
+
+Incoming backup conflicts with existing sealed records must follow an explicit preservation policy without silently rewriting finalized information.
+
+10. Raw Data Retention
+
+Retain all relevant raw data for ten days, including:
+
+- Battery samples.
+- Foreground measurement events.
+- Screen events.
+- Application activity evidence.
+- Network-stat snapshots.
+- Recovery source information.
+- Other raw records required for reconstruction.
+
+Do not prematurely delete raw information needed for aggregation, recovery, reconciliation or repair.
+
+Before cleanup, verify that the corresponding hourly aggregation and coverage data are safely persisted.
+
+Raw cleanup must never make historical repair unreliable or cause measured attribution to disappear.
+
+11. Backup and Restore Compatibility
+
+After changing the database schema, all supported backups from previous application versions must remain restorable.
+
+Implement safe schema-version detection and migration.
+
+Requirements:
+
+- Detect backup versions.
+- Validate archive integrity.
+- Validate database integrity.
+- Migrate old database structures to the new schema.
+- Preserve measured aggregates.
+- Preserve recovered aggregates.
+- Preserve available coverage information.
+- Migrate legacy records without inventing exact coverage.
+- Preserve application settings.
+- Preserve supported historical data.
+- Prevent duplicate records.
+- Handle missing optional legacy tables.
+- Never destroy the current database if restore or migration fails.
+
+Every complete backup must include:
+
+- Unified hourly application aggregation.
+- Separate measured/recovered contributions.
+- Device hourly aggregation.
+- Complete coverage ledger.
+- Raw data within the retention period.
+- Battery samples.
+- Recovery metadata and provenance.
+- Schema and migration metadata.
+- Existing application settings.
+- Other essential data required for a complete restoration.
+
+12. Critical Restore Scenarios
+
+Both scenarios are mandatory.
+
+Scenario 1: Existing measured and recovered data, followed by a new backup restoration
+
+This scenario is particularly important because Supreme ON can recover historical data from the preceding ten days.
+
+Therefore, local and incoming backups may contain overlapping recovered historical information.
+
+Required process:
+
+1. Validate the incoming backup.
+2. Preserve the current live database.
+3. Read the existing and incoming recovered contributions.
+4. Reconcile existing recovered and restored recovered data first.
+5. Deduplicate overlapping recovered activity.
+6. Preserve genuinely non-overlapping recovered activity.
+7. Merge existing and incoming measured contributions.
+8. Reconcile measured coverage ledgers.
+9. Reconcile the unified recovered contribution against unified measured coverage.
+10. Recalculate recovered battery and energy estimates.
+11. Rebuild affected per-application hourly records.
+12. Rebuild dependent hourly and daily summaries.
+13. Update all affected FULL-mode analytics.
+14. Verify all attribution limits and database constraints.
+
+Do not blindly add recovered hourly totals from two backups.
+
+Do not assume that matching package/hour keys alone establish identical activity.
+
+Use interval evidence, coverage and provenance wherever available.
+
+Scenario 2: Recovery first, restoration second
+
+Required process:
+
+1. Install Supreme ON.
+2. Recover available historical activity.
+3. Store recovered hourly application contributions.
+4. Restore a previous backup containing measured history.
+5. Merge the incoming measured contributions and coverage.
+6. Reconcile existing recovered contributions against newly restored measured coverage.
+7. Recalculate recovered battery estimates.
+8. Rebuild unified hourly application records.
+9. Rebuild dependent summaries.
+10. Refresh all affected analytics.
+11. Verify that no duplicated contribution remains.
+
+Both scenarios must produce equivalent results when the underlying source information is equivalent and the relevant records remain within the open modification period.
+
+Recovery and restoration must be idempotent and must not inflate historical values when repeated.
+
+13. Manual Historical Repair Button
+
+Add a manual repair button in Settings.
+
+Suggested location:
+
+Settings → Data Management → Repair Historical Data.
+
+Repair range:
+
+Current day through the latest seven days.
+
+Define and document the exact calendar-date interpretation.
+
+The repair operation must perform:
+
+1. Reconstruct measured hourly aggregation from retained raw measurement data.
+2. Recalculate measured aggregation where necessary.
+3. Run historical recovery again.
+4. Merge newly recovered information with existing recovered contributions.
+5. Deduplicate recovery results.
+6. Reconcile recovered data against measured coverage.
+7. Recalculate recovered battery and energy estimates.
+8. Rebuild per-application, per-hour aggregation.
+9. Rebuild device hourly aggregation where required.
+10. Rebuild affected daily summaries.
+11. Verify screen-on and foreground attribution.
+12. Verify mobile and Wi-Fi attribution.
+13. Verify the one-foreground-app rule.
+14. Verify that no duplicate contribution has been introduced.
+15. Refresh all affected FULL-mode analytics.
+
+Repair must be repeatable.
+
+Running it multiple times with unchanged source information must not increase screen time, foreground sessions, mobile data, Wi-Fi data or battery attribution.
+
+Never modify sealed data through manual repair.
+
+Provide proper progress, completion and error feedback.
+
+Run database work in the appropriate background execution context. Do not freeze or destabilize the UI.
+
+14. COMPLETE and FULL Display Modes
+
+Both modes must remain available throughout the application.
+
+COMPLETE mode:
+
+Display measured contributions only.
+
+FULL mode:
+
+Display measured contributions plus eligible recovered contributions.
+
+Mode switching must not modify the database or trigger additional aggregation that changes underlying values.
+
+Preserve the measured/recovered distinction in detailed views.
+
+All rankings, charts, percentages, cards, totals, application details and historical summaries must use the correct selected mode.
+
+15. CRITICAL: Update Every Application Tab to Use the Correct FULL Data
+
+This is a mandatory part of the implementation, not an optional UI enhancement.
+
+After the new aggregation and recovery architecture is implemented, every relevant application tab must display data derived from the actual updated FULL-mode dataset when FULL mode is selected.
+
+Do not update only the database, Usage screen or recovery overview while leaving other screens on old measured-only data.
+
+Create a consistent authoritative data-access path for effective measured-plus-recovered hourly records.
+
+Audit all ViewModels, repositories, DAO queries, screen models, calculations, charts, cached results and dependent summaries.
+
+No affected screen should bypass the unified aggregation source and read an outdated measured-only dataset in FULL mode.
+
+A. Home tab
+
+Update all relevant home dashboard information:
+
+- Total screen-on time.
+- Application usage.
+- Application ranking.
+- Battery and resource summaries.
+- Energy information.
+- Other metrics that have supported recovered contributions.
+
+In FULL mode, these values must reflect M + H.
+
+Do not double-count live, unaggregated current-day values that are already persisted in hourly or daily aggregates.
+
+B. Usage tab — Highest priority
+
+The Usage tab must be fully updated.
+
+Update:
+
+- App ranking.
+- Per-app foreground duration.
+- Session count.
+- Battery mAh.
+- Energy and power metrics.
+- Mobile data.
+- Wi-Fi data.
+- Percentages.
+- Ranking order.
+- Progress bars.
+- Measured/recovered contribution bars.
+- Period filters.
+- Application detail pages.
+- Hourly history.
+- 24-hour activity breakdown.
+- All other usage analytics.
+
+The visual and calculated values must reflect the actual FULL hourly aggregation.
+
+If an application has 40 minutes measured and 20 minutes recovered, its FULL-mode duration must be 60 minutes.
+
+Its displayed measured/recovered breakdown must remain 40 + 20 minutes.
+
+Percentages and ranking calculations must use the relevant FULL-mode totals, not stale COMPLETE-mode denominators.
+
+Check all Usage-related DAO and repository paths.
+
+In the supplied project, some 24-hour analytics currently query measured-only DAO streams directly, including:
+
+- "selectedDateHourlyAppTotals"
+- "historicalHourlyAverages"
+- "allHourlyDeviceScreenFlow"
+- "allHourlyAppTotalsFlow"
+- "allDailyDatesScreenFlow"
+
+Audit and update these paths so recovered contributions are represented correctly in FULL mode.
+
+Do not assume that updating the primary Usage ranking automatically updates the 24-hour profile and all its subcomponents.
+
+C. Weekly tab — Highest priority
+
+The Weekly tab must be completely updated to reflect the new FULL-mode dataset.
+
+Every Weekly section must use consistent effective data:
+
+1. Weekly Overview.
+2. Day-Based Average.
+3. Daily Duration Distribution.
+4. Total Usage.
+5. Weekly Comparison.
+6. Application Analytics.
+7. Resource Analytics.
+8. Historical Trends and Cumulative Curves.
+9. Selected Application Analytics.
+10. Weekly Insights and derived summaries.
+
+Specific requirements:
+
+Weekly Overview:
+
+- Screen-on time.
+- Screen-off time.
+- App-attributed time.
+- Battery/resource metrics.
+- Relevant network metrics.
+- Weekly totals and averages.
+
+Day-Based Average:
+
+- Calculate weekday averages from the correct FULL-mode daily values.
+- Include recovered historical activity.
+- Preserve sample counts.
+- Do not treat missing days as zero.
+- Keep historical eligibility rules consistent.
+
+Daily Duration Distribution:
+
+- Use the correct FULL-mode daily values.
+- Update all distribution bins, counts, percentages and averages.
+- Maintain the existing time filters.
+
+Total Usage:
+
+- Aggregate measured and recovered data.
+- Do not leave application totals based only on measured daily records.
+
+Weekly Comparison:
+
+- Compare FULL against FULL.
+- Use consistent calculations for the selected week and baseline week.
+- Ensure recovered contributions are included for both periods where available.
+
+Application Analytics:
+
+Update each metric independently:
+
+- Screen time.
+- Battery/energy.
+- Mobile data.
+- Wi-Fi data.
+
+Resource Analytics:
+
+Update the relevant categories:
+
+- Screen time.
+- Battery consumption.
+- Energy.
+- Mobile data.
+- Wi-Fi.
+- Charging.
+- Discharging.
+- All resources.
+
+Historical trends and cumulative curves:
+
+- Include recovered history.
+- Include recovered network contributions.
+- Include recovered screen-time contributions.
+- Include recovered battery/energy estimates.
+- Update selected-application overlays.
+- Update device-versus-app comparisons.
+- Recalculate totals and chart percentages.
+
+Weekly Insights:
+
+Generate insights using the actual selected-mode data.
+
+Never derive an insight from stale COMPLETE-mode values while the UI indicates FULL mode.
+
+Inspect the existing "WeeklyAnalyticsController.kt" and "WeeklyAnalyticsEngine.kt" carefully.
+
+The existing implementation already has some display-mode awareness, but its source assembly and different analytics sections use separate measured, recovered and estimated inputs.
+
+Refactor all affected sections to use a consistent effective FULL-mode dataset.
+
+Do not update only the weekly overview while leaving other sections unchanged.
+
+D. Battery tab
+
+The Battery tab must include eligible recovered resource contributions in FULL mode.
+
+Update:
+
+- Per-application battery usage.
+- Device battery summaries.
+- mAh.
+- Wh/Joules.
+- Power.
+- Hourly battery history.
+- Trends.
+- Rankings.
+- Estimated contributions.
+
+Recovered battery and energy metrics must be identified as estimates.
+
+Maintain the existing measured battery collection and attribution methodology.
+
+Do not replace true measured battery records with recovered estimates.
+
+E. Network tab
+
+Historical network analytics must include recovered OS-reported application data in FULL mode.
+
+Update:
+
+- Application mobile data usage.
+- Application Wi-Fi usage.
+- Historical totals.
+- Rankings.
+- Time-range statistics.
+- Application-level details.
+- Relevant hourly and daily charts.
+
+Do not add background network bytes to foreground time.
+
+Preserve the live network monitor's independent user-controlled behavior and live measurement functionality.
+
+Historical FULL-mode reporting and live monitoring must remain separate but compatible.
+
+F. Devices tab
+
+Update device-level historical information where recovered contributions are available.
+
+Include:
+
+- Screen-on time.
+- Screen-off time.
+- Hourly screen activity.
+- Relevant device resource estimates.
+- Battery and charging/discharging summaries where supported.
+- Device-versus-application comparisons.
+
+Maintain consistent measured/recovered provenance.
+
+G. Settings tab
+
+Preserve existing settings functionality.
+
+Make sure the user can:
+
+- Select COMPLETE or FULL mode.
+- Access manual historical repair.
+- See repair progress and result.
+- Access backup and restore.
+- Preserve all existing permissions and service controls.
+
+Do not unintentionally change unrelated settings.
+
+16. Unified Data Source and Cross-Tab Consistency
+
+Create or adapt an authoritative repository/data-access layer for the new unified hourly aggregation.
+
+Every relevant screen must consume the same effective hourly accounting model.
+
+Do not create one FULL calculation for Usage, another for Weekly and a third for Battery.
+
+Requirements:
+
+- Consistent measured/recovered column semantics.
+- Consistent app/hour identities.
+- Consistent metric-specific reconciliation.
+- Consistent time-zone and hourly-boundary handling.
+- Consistent display-mode handling.
+- Consistent missing-data behavior.
+- Consistent sealed-record behavior.
+
+When two screens display the same application, same metric, same date range and same filters, their underlying values must agree.
+
+For example:
+
+Usage → YouTube → Screen Time
+
+and
+
+Weekly → Application Analytics → YouTube → Screen Time
+
+must return the same effective value for an equivalent date range and metric.
+
+The same cross-check must apply to battery and network metrics.
+
+Different totals are acceptable only when the requested time window, aggregation scope or filter is genuinely different.
+
+All cache keys and derived calculations must account for:
+
+- Display mode.
+- Data changes.
+- Recovery changes.
+- Restore changes.
+- Repair changes.
+- Date range.
+- Metric filters.
+- Relevant selected applications.
+
+Invalidate or refresh stale derived results after a successful restore or repair.
+
+Changing COMPLETE/FULL mode must immediately refresh every affected screen, not just the currently visible tab.
+
+Ensure that current-day live data is included exactly once and does not overlap persisted hourly contributions.
+
+17. Database and Transaction Integrity
+
+All merge, recovery, repair, migration and restore operations must be safe.
+
+Requirements:
+
+- Use appropriate SQLite transactions.
+- Protect against partial restoration.
+- Protect against interrupted repair.
+- Use stable record identities.
+- Use suitable uniqueness constraints.
+- Avoid duplicate insertion.
+- Avoid destructive measured-data replacement.
+- Maintain consistent coverage and aggregation records.
+- Support safe retry after failure.
+- Prevent concurrent monitoring writes from corrupting restore or repair.
+- Preserve WAL/database consistency.
+- Rebuild dependent summaries after successful modifications.
+- Prevent partially reconciled data from being exposed as complete FULL-mode data.
+
+Do not introduce unnecessary parallel databases or competing aggregation pipelines.
+
+18. UI and Background Functionality Preservation
+
+Existing UI and background functionality must remain intact.
+
+The following must not be unintentionally disabled or damaged:
+
+- Home dashboard.
+- Usage tab.
+- Weekly tab.
+- Battery tab.
+- Network tab.
+- Devices tab.
+- Settings tab.
+- Application foreground attribution.
+- Battery monitoring.
+- Network monitoring.
+- Screen-on/screen-off monitoring.
+- Floating timer.
+- Floating information window.
+- Background services.
+- Accessibility functionality.
+- Boot recovery.
+- Notifications.
+- Backup and restore interface.
+- Historical reporting.
+- Existing analytics.
+- Existing settings.
+- All other currently working application features.
+
+Database operations must not block the UI thread.
+
+Use appropriate background execution and safe UI-state updates.
+
+Do not introduce:
+
+- Invisible touch-blocking overlays.
+- Lifecycle problems.
+- Unnecessary service interruptions.
+- Missing navigation destinations.
+- Broken screen states.
+- Stale analytics after a mode switch.
+- UI crashes caused by migration, recovery or restoration.
+
+19. Mandatory Testing
+
+Do not consider the implementation complete without testing all relevant cases.
+
+Recovery and aggregation:
+
+1. Fresh installation followed by historical recovery.
+2. Recovery repeated multiple times.
+3. Recovery with partial measured coverage.
+4. Recovery when measured screen-on exists but foreground attribution is missing.
+5. Recovery when no measured coverage exists.
+6. Multiple applications sharing one hourly bucket.
+7. Foreground attribution across screen-on and screen-off boundaries.
+8. Screen-off network activity without foreground activity.
+9. Recovered battery estimation.
+10. System UI exclusion.
+11. Legitimate System Launcher attribution.
+12. Historical System UI records from legacy data or backups.
+
+Backup and restoration:
+
+13. Recovery followed by restoration.
+14. Existing measured and recovered data followed by restoration.
+15. Restore the same backup twice.
+16. Restore overlapping recovered intervals.
+17. Restore overlapping measured intervals.
+18. Restore new non-overlapping historical information.
+19. Restore old backups without coverage tables.
+20. Restore incomplete coverage records.
+21. Interrupted restoration.
+22. Old-schema migration.
+23. Sealed-record conflict handling.
+
+Repair and retention:
+
+24. Repeated manual repair.
+25. Recovery after manual repair.
+26. Recalculation of recovered estimates.
+27. Raw data retention.
+28. Battery sample retention.
+29. Ten-day open-window boundaries.
+30. Sealing after the correct individual hourly expiry.
+31. Prevention of repair or recalculation of sealed data.
+
+Analytics and UI:
+
+32. COMPLETE-mode Usage results.
+33. FULL-mode Usage results.
+34. COMPLETE-mode Weekly results.
+35. FULL-mode Weekly results.
+36. FULL-mode Battery results.
+37. FULL-mode historical Network results.
+38. FULL-mode Devices results.
+39. Home dashboard consistency.
+40. Application-detail consistency.
+41. 24-hour profile consistency.
+42. Weekly trend and comparison consistency.
+43. Switching modes while viewing different tabs.
+44. Updating all affected analytics after restoration.
+45. Updating all affected analytics after manual repair.
+46. No stale cached results.
+47. Existing navigation and UI functionality.
+48. Background services and live network monitoring functionality.
+
+Mandatory data invariants:
+
+- No duplicate activity contribution.
+- No measured-data loss.
+- No impossible hourly foreground totals.
+- Exactly one foreground owner for each attributable screen-on interval.
+- No network attribution forced into foreground duration.
+- No invalid System UI foreground attribution.
+- Legitimate launcher activity remains supported.
+- No premature sealing.
+- No modification of sealed records.
+- No incomplete coverage falsely marked exact.
+- No repeated-recovery inflation.
+- No repeated-restore inflation.
+- No repeated-repair inflation.
+- COMPLETE mode remains measured-only.
+- FULL mode remains measured plus eligible recovered data.
+- All affected analytics reflect the currently selected mode.
+
+20. Implementation Workflow and Change Control
+
+Before modifying code:
+
+1. Examine the entire Android project.
+2. Map the existing recovery implementation.
+3. Map the existing measured attribution pipeline.
+4. Map hourly aggregation and database structures.
+5. Map coverage-ledger generation and usage.
+6. Map backup creation and serialization.
+7. Map restore and conflict resolution.
+8. Map schema migration.
+9. Map manual and automatic maintenance.
+10. Map every ViewModel and repository that supplies analytics.
+11. Map every application's tab and its dependent data sources.
+12. Identify all direct DAO queries that bypass the effective aggregation repository.
+13. Identify stale caches, independent calculations and legacy data paths.
+14. Prepare a complete implementation plan.
+
+Do not assume changing one class is sufficient.
+
+After modifying a component, inspect and update every dependent component.
+
+For example, changing hourly aggregation must also account for:
+
+- Database entities.
+- DAOs and SQL queries.
+- Repositories.
+- Backup serialization.
+- Restore deserialization.
+- Schema migrations.
+- Recovery calculations.
+- Reconciliation.
+- Daily summaries.
+- Weekly statistics.
+- Battery estimates.
+- Network analytics.
+- Application rankings.
+- Home dashboard.
+- Usage screen.
+- Weekly screen.
+- Battery screen.
+- Network screen.
+- Devices screen.
+- UI models.
+- Caching.
+- Export functionality.
+- Tests.
+
+Do not leave old code paths using the previous aggregation model.
+
+Avoid unnecessary refactoring of unrelated functionality.
+
+Preserve existing measured attribution methodology unless a specific change is essential to this specification.
+
+21. Final Validation and Delivery
+
+After implementation:
+
+- Build the complete Android project.
+- Run relevant unit tests.
+- Run integration tests.
+- Run database migration tests.
+- Run old-backup compatibility tests.
+- Run both critical restoration scenarios.
+- Run manual repair tests.
+- Verify database constraints.
+- Verify measured/recovered contribution separation.
+- Verify COMPLETE and FULL modes.
+- Verify System UI filtering.
+- Verify single-application foreground attribution.
+- Verify network attribution.
+- Verify battery estimation.
+- Verify ten-day retention and sealing.
+- Verify every affected application tab.
+- Verify that the UI refreshes after repair and restoration.
+- Verify existing background services and features.
+- Inspect logs for runtime errors.
+
+Do not bypass, disable or weaken existing tests simply to achieve a successful build.
+
+Do not claim success if functionality has not been tested.
+
+If a test fails, investigate and correct the underlying problem.
+
+Deliver a final implementation report containing:
+
+1. Files and components modified.
+2. Database schema changes.
+3. Migration strategy.
+4. Recovery and reconciliation changes.
+5. System UI filtering and legacy-data cleanup.
+6. Backup and restore changes.
+7. Manual repair implementation.
+8. Repository and analytics changes.
+9. All application tabs updated.
+10. Test results.
+11. Build results.
+12. Known limitations.
+13. Confirmation that measured data is preserved.
+14. Confirmation that existing functionality remains operational.
+
+FINAL NON-NEGOTIABLE INSTRUCTION
+
+My priority is completeness over accuracy, but never unreasonable overestimation.
+
+Preserve measured data, recover genuinely missing historical activity, maintain one unified hourly application aggregation table with independent measured and recovered contributions, prevent duplicate attribution and retain historical information wherever reasonably possible.
+
+FULL mode must represent the actual effective measured + recovered data throughout the entire application, not just in the Usage screen.
+
+The Usage and Weekly tabs are particularly important and must be fully updated, including every chart, ranking, calculation, summary, filter, application detail and historical comparison.
+
+Do not allow any tab to continue showing outdated measured-only results when FULL mode is selected.
+
+Correct the System UI attribution contamination without excluding legitimate System Launcher activity or losing legitimate background network data.
+
+Preserve all existing Supreme ON functionality, especially the measured attribution method, battery monitoring, network monitoring, background services, floating features, UI and database integrity.
+
+Do not sacrifice a working feature to implement this redesign.
+
+The implementation is complete only when the entire data lifecycle works consistently: measurement → recovery → aggregation → backup → restore → reconciliation → repair → sealing → analytics across every relevant application tab.
+
+A successful compilation alone is not proof of successful implementation.
